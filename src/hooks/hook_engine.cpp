@@ -1,0 +1,682 @@
+#include "xhook/hooks/hook_engine.hpp"
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <tlhelp32.h>
+
+#include <algorithm>
+#include <cstring>
+#include <limits>
+#include <vector>
+
+#include "Zydis.h"
+#include "xhook/core/memory.hpp"
+#include "xhook/core/provenance.hpp"
+
+namespace xhook::hooks {
+namespace {
+
+constexpr size_t kPatchSize = 5;  // E9 rel32 on both x86 and near-relay x64.
+
+bool FitsInt32(int64_t delta) noexcept {
+  return delta >= (std::numeric_limits<int32_t>::min)() &&
+         delta <= (std::numeric_limits<int32_t>::max)();
+}
+
+// Allocates an executable page within +-2GB of `near_addr` on x64 (or anywhere
+// on x86) so a minimal 5-byte E9 rel32 patch at `near_addr` can always reach it.
+void* AllocExecutableNear(uintptr_t near_addr, size_t size) {
+#if defined(_M_X64) || defined(__x86_64__)
+  SYSTEM_INFO si{};
+  GetSystemInfo(&si);
+  const uintptr_t gran = si.dwAllocationGranularity ? si.dwAllocationGranularity : 0x10000;
+  const uintptr_t min_sys = reinterpret_cast<uintptr_t>(si.lpMinimumApplicationAddress);
+  const uintptr_t max_sys = reinterpret_cast<uintptr_t>(si.lpMaximumApplicationAddress);
+  constexpr uintptr_t kMaxRange = 0x70000000ull;  // safely inside +-2GB
+
+  const uintptr_t lo =
+      (near_addr > min_sys + kMaxRange) ? (near_addr - kMaxRange) : min_sys;
+  const uintptr_t hi =
+      (near_addr + kMaxRange < max_sys) ? (near_addr + kMaxRange) : max_sys;
+
+  const uintptr_t aligned_center = near_addr & ~(gran - 1);
+  // Alternate outward above and below target for fast allocation.
+  for (uintptr_t step = gran; step < kMaxRange; step += gran) {
+    if (aligned_center + step <= hi) {
+      MEMORY_BASIC_INFORMATION mbi{};
+      if (VirtualQuery(reinterpret_cast<void*>(aligned_center + step), &mbi, sizeof(mbi)) &&
+          mbi.State == MEM_FREE && mbi.RegionSize >= size) {
+        const uintptr_t cand = (reinterpret_cast<uintptr_t>(mbi.BaseAddress) + gran - 1) &
+                               ~(gran - 1);
+        if (cand >= lo && cand <= hi) {
+          void* mem = VirtualAlloc(reinterpret_cast<void*>(cand), size,
+                                   MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+          if (mem) return mem;
+        }
+      }
+    }
+    if (aligned_center >= lo + step) {
+      MEMORY_BASIC_INFORMATION mbi{};
+      if (VirtualQuery(reinterpret_cast<void*>(aligned_center - step), &mbi, sizeof(mbi)) &&
+          mbi.State == MEM_FREE && mbi.RegionSize >= size) {
+        const uintptr_t cand = (reinterpret_cast<uintptr_t>(mbi.BaseAddress) + gran - 1) &
+                               ~(gran - 1);
+        if (cand >= lo && cand <= hi) {
+          void* mem = VirtualAlloc(reinterpret_cast<void*>(cand), size,
+                                   MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+          if (mem) return mem;
+        }
+      }
+    }
+  }
+  return nullptr;
+#else
+  (void)near_addr;
+  return VirtualAlloc(nullptr, size, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+#endif
+}
+
+struct SuspendedThread {
+  HANDLE handle{nullptr};
+  DWORD tid{0};
+};
+
+std::vector<SuspendedThread> SuspendOtherThreads() {
+  std::vector<SuspendedThread> list;
+  // Pre-reserve BEFORE suspending any thread so vector growth never touches
+  // the process heap while a suspended thread may hold the heap lock.
+  list.reserve(256);
+  const DWORD pid = GetCurrentProcessId();
+  const DWORD self_tid = GetCurrentThreadId();
+  HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+  if (snap == INVALID_HANDLE_VALUE) return list;
+
+  THREADENTRY32 te{};
+  te.dwSize = sizeof(te);
+  if (Thread32First(snap, &te)) {
+    do {
+      if (te.th32OwnerProcessID == pid && te.th32ThreadID != self_tid) {
+        if (list.size() == list.capacity()) break;
+        HANDLE h = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT,
+                              FALSE, te.th32ThreadID);
+        if (h) {
+          if (SuspendThread(h) != static_cast<DWORD>(-1)) {
+            list.push_back({h, te.th32ThreadID});
+          } else {
+            CloseHandle(h);
+          }
+        }
+      }
+    } while (Thread32Next(snap, &te));
+  }
+  CloseHandle(snap);
+  return list;
+}
+
+void FixupSuspendedThreadIps(const std::vector<SuspendedThread>& threads,
+                             uintptr_t old_start, uintptr_t old_end,
+                             const std::vector<std::pair<uintptr_t, uintptr_t>>& ip_map) {
+  for (const auto& t : threads) {
+    CONTEXT ctx{};
+    ctx.ContextFlags = CONTEXT_CONTROL;
+    if (!GetThreadContext(t.handle, &ctx)) continue;
+#if defined(_M_X64) || defined(__x86_64__)
+    const uintptr_t ip = ctx.Rip;
+#else
+    const uintptr_t ip = ctx.Eip;
+#endif
+    if (ip >= old_start && ip < old_end) {
+      for (const auto& kv : ip_map) {
+        if (kv.first == ip) {
+#if defined(_M_X64) || defined(__x86_64__)
+          ctx.Rip = kv.second;
+#else
+          ctx.Eip = static_cast<DWORD>(kv.second);
+#endif
+          SetThreadContext(t.handle, &ctx);
+          break;
+        }
+      }
+    }
+  }
+}
+
+void ResumeAndCloseThreads(std::vector<SuspendedThread>& threads) {
+  for (auto& t : threads) {
+    ResumeThread(t.handle);
+    CloseHandle(t.handle);
+  }
+  threads.clear();
+}
+
+void EmitAbsJump64(std::vector<uint8_t>& out, uintptr_t target) {
+  out.push_back(0xFF);
+  out.push_back(0x25);
+  out.push_back(0x00);
+  out.push_back(0x00);
+  out.push_back(0x00);
+  out.push_back(0x00);
+  const uint64_t val = static_cast<uint64_t>(target);
+  const size_t pos = out.size();
+  out.resize(pos + 8);
+  std::memcpy(out.data() + pos, &val, 8);
+}
+
+void EmitRel32Jump(std::vector<uint8_t>& out, uintptr_t dst_ip, uintptr_t target) {
+  const int64_t rel = static_cast<int64_t>(target) - static_cast<int64_t>(dst_ip + 5);
+  const auto r32 = static_cast<int32_t>(rel);
+  out.push_back(0xE9);
+  const size_t pos = out.size();
+  out.resize(pos + 4);
+  std::memcpy(out.data() + pos, &r32, 4);
+}
+
+struct RelocationPlan {
+  size_t stolen_bytes{0};
+  std::vector<uint8_t> original_bytes;
+  std::vector<uint8_t> trampoline_code;
+  std::vector<std::pair<uintptr_t, uintptr_t>> ip_map;
+};
+
+// Decodes and relocates instructions starting at `target` for at least `min_bytes`
+// into a trampoline positioned at `trampoline_base`.
+Status BuildRelocatedTrampoline(uintptr_t target, uintptr_t trampoline_base,
+                                size_t min_bytes, RelocationPlan* plan) {
+  if (!plan) return Status::Error(StatusCode::InvalidArgument, "Null relocation plan");
+  *plan = RelocationPlan{};
+
+  ZydisDecoder decoder;
+#if defined(_M_X64) || defined(__x86_64__)
+  ZydisDecoderInit(&decoder, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64);
+#else
+  ZydisDecoderInit(&decoder, ZYDIS_MACHINE_MODE_LEGACY_32, ZYDIS_STACK_WIDTH_32);
+#endif
+
+  uint8_t src_buf[64]{};
+  if (!memory::ReadSafe(target, src_buf, sizeof(src_buf))) {
+    return Status::Error(StatusCode::PreimageMismatch,
+                         "Cannot read target instructions at " + HexAddress(target));
+  }
+
+  struct DecodedItem {
+    size_t offset{0};
+    ZydisDecodedInstruction instr{};
+    ZydisDecodedOperand operands[ZYDIS_MAX_OPERAND_COUNT]{};
+  };
+  std::vector<DecodedItem> items;
+  size_t offset = 0;
+  while (offset < min_bytes) {
+    if (offset >= sizeof(src_buf)) {
+      return Status::Error(StatusCode::UnsupportedRelocation,
+                           "Stolen prologue exceeds decode buffer");
+    }
+    DecodedItem item;
+    item.offset = offset;
+    if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(&decoder, src_buf + offset,
+                                             sizeof(src_buf) - offset, &item.instr,
+                                             item.operands))) {
+      return Status::Error(StatusCode::UnsupportedRelocation,
+                           "Zydis failed to decode instruction at " +
+                               HexAddress(target + offset));
+    }
+    offset += item.instr.length;
+    items.push_back(item);
+  }
+
+  plan->stolen_bytes = offset;
+  plan->original_bytes.assign(src_buf, src_buf + offset);
+
+  // Fail closed if any stolen direct branch targets the interior of the stolen span.
+  for (const auto& item : items) {
+    if (item.instr.attributes & ZYDIS_ATTRIB_IS_RELATIVE) {
+      if (item.instr.meta.branch_type != ZYDIS_BRANCH_TYPE_NONE &&
+          item.instr.operand_count > 0 &&
+          item.operands[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+        ZyanU64 abs_dest = 0;
+        if (ZYAN_SUCCESS(ZydisCalcAbsoluteAddress(&item.instr, &item.operands[0],
+                                                  target + item.offset, &abs_dest))) {
+          if (abs_dest > target && abs_dest < target + offset) {
+            return Status::Error(StatusCode::UnsupportedRelocation,
+                                 "Branch jumps into displaced prologue interior");
+          }
+        }
+      }
+    }
+  }
+
+  // Reserve a literal pointer pool for out-of-range x64 relative calls if needed.
+  std::vector<std::pair<size_t, uintptr_t>> call_pool_fixups;
+
+  for (const auto& item : items) {
+    const uintptr_t src_ip = target + item.offset;
+    const uintptr_t dst_ip = trampoline_base + plan->trampoline_code.size();
+    plan->ip_map.push_back({src_ip, dst_ip});
+
+    const uint8_t* raw = src_buf + item.offset;
+    const size_t len = item.instr.length;
+
+    if (item.instr.mnemonic == ZYDIS_MNEMONIC_LOOP ||
+        item.instr.mnemonic == ZYDIS_MNEMONIC_LOOPE ||
+        item.instr.mnemonic == ZYDIS_MNEMONIC_LOOPNE ||
+        item.instr.mnemonic == ZYDIS_MNEMONIC_JCXZ ||
+        item.instr.mnemonic == ZYDIS_MNEMONIC_JECXZ ||
+        item.instr.mnemonic == ZYDIS_MNEMONIC_JRCXZ) {
+      return Status::Error(StatusCode::UnsupportedRelocation,
+                           "LOOP/JRCXZ instruction in displaced span is unsupported");
+    }
+
+    if (!(item.instr.attributes & ZYDIS_ATTRIB_IS_RELATIVE)) {
+      plan->trampoline_code.insert(plan->trampoline_code.end(), raw, raw + len);
+      continue;
+    }
+
+    // 1. Direct relative CALL (exclude indirect memory FF 15 [RIP+disp32] which falls through to #4)
+    if (item.instr.mnemonic == ZYDIS_MNEMONIC_CALL &&
+        item.instr.meta.branch_type != ZYDIS_BRANCH_TYPE_NONE &&
+        item.instr.operand_count > 0 &&
+        item.operands[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+      ZyanU64 abs_dest = 0;
+      if (!ZYAN_SUCCESS(ZydisCalcAbsoluteAddress(&item.instr, &item.operands[0], src_ip,
+                                                 &abs_dest))) {
+        return Status::Error(StatusCode::UnsupportedRelocation,
+                             "Failed to compute relative CALL destination");
+      }
+      const int64_t new_rel =
+          static_cast<int64_t>(abs_dest) - static_cast<int64_t>(dst_ip + 5);
+      if (FitsInt32(new_rel)) {
+        const auto r32 = static_cast<int32_t>(new_rel);
+        plan->trampoline_code.push_back(0xE8);
+        const size_t p = plan->trampoline_code.size();
+        plan->trampoline_code.resize(p + 4);
+        std::memcpy(plan->trampoline_code.data() + p, &r32, 4);
+      } else {
+#if defined(_M_X64) || defined(__x86_64__)
+        // FF 15 <disp32> (call qword ptr [rip + disp32]) patched after loop.
+        plan->trampoline_code.push_back(0xFF);
+        plan->trampoline_code.push_back(0x15);
+        const size_t disp_pos = plan->trampoline_code.size();
+        plan->trampoline_code.resize(disp_pos + 4, 0);
+        call_pool_fixups.push_back({disp_pos, static_cast<uintptr_t>(abs_dest)});
+#else
+        return Status::Error(StatusCode::UnsupportedRelocation, "x86 CALL out of range");
+#endif
+      }
+      continue;
+    }
+
+    // 2. Direct unconditional JMP (exclude indirect memory FF 25 [RIP+disp32] which falls through to #4)
+    if (item.instr.mnemonic == ZYDIS_MNEMONIC_JMP &&
+        item.instr.meta.branch_type != ZYDIS_BRANCH_TYPE_NONE &&
+        item.instr.operand_count > 0 &&
+        item.operands[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+      ZyanU64 abs_dest = 0;
+      if (!ZYAN_SUCCESS(ZydisCalcAbsoluteAddress(&item.instr, &item.operands[0], src_ip,
+                                                 &abs_dest))) {
+        return Status::Error(StatusCode::UnsupportedRelocation,
+                             "Failed to compute relative JMP destination");
+      }
+      const int64_t new_rel =
+          static_cast<int64_t>(abs_dest) - static_cast<int64_t>(dst_ip + 5);
+      if (FitsInt32(new_rel)) {
+        EmitRel32Jump(plan->trampoline_code, dst_ip, static_cast<uintptr_t>(abs_dest));
+      } else {
+#if defined(_M_X64) || defined(__x86_64__)
+        EmitAbsJump64(plan->trampoline_code, static_cast<uintptr_t>(abs_dest));
+#else
+        return Status::Error(StatusCode::UnsupportedRelocation, "x86 JMP out of range");
+#endif
+      }
+      continue;
+    }
+
+    // 3. Conditional Jcc (including short-branch expansion!)
+    if (item.instr.meta.category == ZYDIS_CATEGORY_COND_BR) {
+      ZyanU64 abs_dest = 0;
+      if (!ZYAN_SUCCESS(ZydisCalcAbsoluteAddress(&item.instr, &item.operands[0], src_ip,
+                                                 &abs_dest))) {
+        return Status::Error(StatusCode::UnsupportedRelocation,
+                             "Failed to compute Jcc destination");
+      }
+      const uint8_t cc = (raw[0] == 0x0F) ? (raw[1] & 0x0F) : (raw[0] & 0x0F);
+      const int64_t new_rel =
+          static_cast<int64_t>(abs_dest) - static_cast<int64_t>(dst_ip + 6);
+      if (FitsInt32(new_rel)) {
+        const auto r32 = static_cast<int32_t>(new_rel);
+        plan->trampoline_code.push_back(0x0F);
+        plan->trampoline_code.push_back(static_cast<uint8_t>(0x80 | cc));
+        const size_t p = plan->trampoline_code.size();
+        plan->trampoline_code.resize(p + 4);
+        std::memcpy(plan->trampoline_code.data() + p, &r32, 4);
+      } else {
+#if defined(_M_X64) || defined(__x86_64__)
+        // Inverted short Jcc over 14-byte abs jump.
+        plan->trampoline_code.push_back(static_cast<uint8_t>(0x70 | (cc ^ 1)));
+        plan->trampoline_code.push_back(14);
+        EmitAbsJump64(plan->trampoline_code, static_cast<uintptr_t>(abs_dest));
+#else
+        return Status::Error(StatusCode::UnsupportedRelocation, "x86 Jcc out of range");
+#endif
+      }
+      continue;
+    }
+
+    // 4. x64 RIP-relative memory operand (e.g., MOV RAX, [RIP+disp32], LEA, CMP, etc.)
+    if (item.instr.raw.disp.size == 32 && item.instr.raw.disp.offset > 0) {
+      int32_t old_disp = 0;
+      std::memcpy(&old_disp, raw + item.instr.raw.disp.offset, sizeof(old_disp));
+      const int64_t abs_addr =
+          static_cast<int64_t>(src_ip + len) + static_cast<int64_t>(old_disp);
+      const int64_t new_disp = abs_addr - static_cast<int64_t>(dst_ip + len);
+      if (!FitsInt32(new_disp)) {
+        return Status::Error(StatusCode::UnsupportedRelocation,
+                             "RIP-relative operand out of +-2GB range from trampoline");
+      }
+      const size_t base_pos = plan->trampoline_code.size();
+      plan->trampoline_code.insert(plan->trampoline_code.end(), raw, raw + len);
+      const auto d32 = static_cast<int32_t>(new_disp);
+      std::memcpy(plan->trampoline_code.data() + base_pos + item.instr.raw.disp.offset, &d32, 4);
+      continue;
+    }
+
+    return Status::Error(StatusCode::UnsupportedRelocation,
+                         "Unsupported relative instruction at " + HexAddress(src_ip));
+  }
+
+  // Append jump back to target + stolen_bytes.
+  const uintptr_t resume_addr = target + plan->stolen_bytes;
+  const uintptr_t jmp_ip = trampoline_base + plan->trampoline_code.size();
+  const int64_t back_rel =
+      static_cast<int64_t>(resume_addr) - static_cast<int64_t>(jmp_ip + 5);
+  if (FitsInt32(back_rel)) {
+    EmitRel32Jump(plan->trampoline_code, jmp_ip, resume_addr);
+  } else {
+#if defined(_M_X64) || defined(__x86_64__)
+    EmitAbsJump64(plan->trampoline_code, resume_addr);
+#else
+    return Status::Error(StatusCode::UnsupportedRelocation, "Cannot emit return jump");
+#endif
+  }
+
+  // Append literal pool for out-of-range x64 calls.
+  if (!call_pool_fixups.empty()) {
+    while ((plan->trampoline_code.size() & 7) != 0) plan->trampoline_code.push_back(0xCC);
+    for (const auto& fix : call_pool_fixups) {
+      const size_t slot_off = plan->trampoline_code.size();
+      const uint64_t val = static_cast<uint64_t>(fix.second);
+      plan->trampoline_code.resize(slot_off + 8);
+      std::memcpy(plan->trampoline_code.data() + slot_off, &val, 8);
+      const int32_t disp = static_cast<int32_t>(slot_off - (fix.first + 4));
+      std::memcpy(plan->trampoline_code.data() + fix.first, &disp, 4);
+    }
+  }
+
+  return Status::Ok();
+}
+
+}  // namespace
+
+struct InlineHook::Impl {
+  bool installed{false};
+  void* alloc_page{nullptr};
+  size_t alloc_size{0};
+  HookReceipt receipt;
+  lifecycle::CallbackRundown rundown;
+  bool suspend_threads{true};
+};
+
+InlineHook::InlineHook() = default;
+
+InlineHook::~InlineHook() { Remove(); }
+
+InlineHook::InlineHook(InlineHook&& other) noexcept : impl_(std::move(other.impl_)) {}
+
+InlineHook& InlineHook::operator=(InlineHook&& other) noexcept {
+  if (this != &other) {
+    Remove();
+    impl_ = std::move(other.impl_);
+  }
+  return *this;
+}
+
+Status InlineHook::Install(const InlineHookConfig& config) {
+  if (impl_ && impl_->installed) {
+    return Status::Error(StatusCode::AlreadyHooked, "InlineHook already installed: " + config.name);
+  }
+  if (!config.target || !config.detour) {
+    return Status::Error(StatusCode::InvalidArgument, "Target and detour must be non-null");
+  }
+  if (!memory::IsExecutableAddress(config.target, kPatchSize)) {
+    return Status::Error(StatusCode::MemoryProtectionFailed,
+                         "Target address is not executable: " + HexAddress(config.target));
+  }
+
+  if (!config.preimages.empty()) {
+    const Status pre = target::VerifyPreimages(config.preimages);
+    if (!pre) return pre;
+  }
+
+  const auto foreign = provenance::InspectTargetPrologue(config.target);
+  if (foreign.detected) {
+    if (config.foreign_policy == ForeignHookPolicy::FailClosed) {
+      return Status::Error(StatusCode::ForeignHookDetected,
+                           "Foreign patch (" +
+                               std::string(provenance::ForeignPatchKindName(foreign.kind)) +
+                               ") owned by " + foreign.owner_module + " at " +
+                               HexAddress(config.target));
+    }
+    if (config.foreign_policy == ForeignHookPolicy::InspectOnly) {
+      if (!impl_) impl_ = std::make_unique<Impl>();
+      impl_->receipt = HookReceipt{};
+      impl_->receipt.name = config.name;
+      impl_->receipt.target = config.target;
+      impl_->receipt.foreign_before = foreign;
+      impl_->receipt.last_status = Status::Error(StatusCode::ForeignHookDetected, "InspectOnly");
+      return impl_->receipt.last_status;
+    }
+  }
+
+  constexpr size_t kPageAlloc = 4096;
+  void* page = AllocExecutableNear(config.target, kPageAlloc);
+  if (!page) {
+    return Status::Error(StatusCode::AllocationFailed,
+                         "Failed to allocate executable trampoline near " +
+                             HexAddress(config.target),
+                         GetLastError());
+  }
+
+  const auto tramp_base = reinterpret_cast<uintptr_t>(page);
+  RelocationPlan plan;
+  const Status reloc = BuildRelocatedTrampoline(config.target, tramp_base, kPatchSize, &plan);
+  if (!reloc) {
+    VirtualFree(page, 0, MEM_RELEASE);
+    return reloc;
+  }
+
+  std::memcpy(page, plan.trampoline_code.data(), plan.trampoline_code.size());
+
+  // Determine jump destination for the 5-byte patch at target.
+  uintptr_t patch_dest = config.detour;
+  uintptr_t relay_addr = 0;
+  const int64_t direct_rel =
+      static_cast<int64_t>(config.detour) - static_cast<int64_t>(config.target + 5);
+  if (!FitsInt32(direct_rel)) {
+#if defined(_M_X64) || defined(__x86_64__)
+    const size_t relay_off = (plan.trampoline_code.size() + 15) & ~size_t(15);
+    std::vector<uint8_t> relay_bytes;
+    EmitAbsJump64(relay_bytes, config.detour);
+    std::memcpy(static_cast<uint8_t*>(page) + relay_off, relay_bytes.data(), relay_bytes.size());
+    relay_addr = tramp_base + relay_off;
+    patch_dest = relay_addr;
+#else
+    VirtualFree(page, 0, MEM_RELEASE);
+    return Status::Error(StatusCode::UnsupportedRelocation, "Detour out of x86 range");
+#endif
+  }
+
+  // Build patched target bytes (E9 rel32 + NOP pad to stolen_bytes).
+  std::vector<uint8_t> patched;
+  EmitRel32Jump(patched, config.target, patch_dest);
+  while (patched.size() < plan.stolen_bytes) patched.push_back(0x90);
+
+  // Switch page protection, suspend threads, fix IPs, write patch, flush icache.
+  DWORD old_protect = 0;
+  if (!VirtualProtect(reinterpret_cast<void*>(config.target), plan.stolen_bytes,
+                      PAGE_EXECUTE_READWRITE, &old_protect)) {
+    const DWORD err = GetLastError();
+    VirtualFree(page, 0, MEM_RELEASE);
+    return Status::Error(StatusCode::MemoryProtectionFailed,
+                         "VirtualProtect failed on target " + HexAddress(config.target), err);
+  }
+
+  std::vector<SuspendedThread> suspended;
+  if (config.suspend_threads) suspended = SuspendOtherThreads();
+
+  std::memcpy(reinterpret_cast<void*>(config.target), patched.data(), patched.size());
+  FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<void*>(config.target),
+                        patched.size());
+  FlushInstructionCache(GetCurrentProcess(), page, kPageAlloc);
+
+  if (config.suspend_threads) {
+    FixupSuspendedThreadIps(suspended, config.target, config.target + plan.stolen_bytes,
+                            plan.ip_map);
+    ResumeAndCloseThreads(suspended);
+  }
+
+  DWORD ignored = 0;
+  VirtualProtect(reinterpret_cast<void*>(config.target), plan.stolen_bytes, old_protect, &ignored);
+
+  if (!impl_) impl_ = std::make_unique<Impl>();
+  impl_->installed = true;
+  impl_->alloc_page = page;
+  impl_->alloc_size = kPageAlloc;
+  impl_->suspend_threads = config.suspend_threads;
+  impl_->rundown.Reset();
+
+  auto& r = impl_->receipt;
+  r = HookReceipt{};
+  r.name = config.name.empty() ? ("inline@" + HexAddress(config.target)) : config.name;
+  r.kind = HookKind::InlineDetour;
+  r.owner = config.owner;
+  r.target = config.target;
+  r.detour = config.detour;
+  r.trampoline = tramp_base;
+  r.relay = relay_addr;
+  r.stolen_bytes = plan.stolen_bytes;
+  r.original_bytes = std::move(plan.original_bytes);
+  r.patched_bytes = std::move(patched);
+  r.trampoline_bytes = std::move(plan.trampoline_code);
+  r.foreign_before = foreign;
+  r.sealed = true;
+  r.active = true;
+  r.last_status = Status::Ok("Inline hook installed");
+  return r.last_status;
+}
+
+Status InlineHook::Remove(uint32_t drain_timeout_ms) {
+  if (!impl_ || !impl_->installed) return Status::Ok();
+
+  // 1. Close callback admission immediately.
+  impl_->rundown.BeginRetire();
+
+  // 2. Restore original target bytes before waiting for callbacks to drain.
+  auto& r = impl_->receipt;
+  DWORD old_protect = 0;
+  if (!VirtualProtect(reinterpret_cast<void*>(r.target), r.original_bytes.size(),
+                      PAGE_EXECUTE_READWRITE, &old_protect)) {
+    return Status::Error(StatusCode::MemoryProtectionFailed,
+                         "VirtualProtect failed during hook removal", GetLastError());
+  }
+
+  std::vector<SuspendedThread> suspended;
+  if (impl_->suspend_threads) suspended = SuspendOtherThreads();
+
+  std::memcpy(reinterpret_cast<void*>(r.target), r.original_bytes.data(), r.original_bytes.size());
+  FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<void*>(r.target),
+                        r.original_bytes.size());
+
+  if (impl_->suspend_threads) ResumeAndCloseThreads(suspended);
+
+  DWORD ignored = 0;
+  VirtualProtect(reinterpret_cast<void*>(r.target), r.original_bytes.size(), old_protect, &ignored);
+
+  r.active = false;
+  impl_->installed = false;
+
+  // 3. Drain in-flight callbacks before freeing trampoline memory!
+  const bool drained = impl_->rundown.WaitUntilDrained(drain_timeout_ms);
+  if (!drained) {
+    // Keep trampoline allocated to prevent UAF if a callback is still stuck!
+    r.last_status = Status::Error(StatusCode::Timeout,
+                                  "Hook bytes restored, but in-flight callbacks did not drain; "
+                                  "trampoline retained to prevent use-after-free");
+    return r.last_status;
+  }
+
+  // 4. Verify zero threads still have their IP inside the trampoline/relay page.
+  if (impl_->alloc_page) {
+    const auto start = reinterpret_cast<uintptr_t>(impl_->alloc_page);
+    const auto end = start + impl_->alloc_size;
+    if (!WaitUntilNoThreadInRange(start, end, drain_timeout_ms)) {
+      r.last_status = Status::Error(StatusCode::Timeout,
+                                    "Hook bytes restored, but a thread IP remained inside "
+                                    "trampoline; page retained to prevent use-after-free");
+      return r.last_status;
+    }
+    VirtualFree(impl_->alloc_page, 0, MEM_RELEASE);
+    impl_->alloc_page = nullptr;
+    impl_->alloc_size = 0;
+  }
+  r.last_status = Status::Ok("Inline hook removed and drained");
+  return r.last_status;
+}
+
+bool WaitUntilNoThreadInRange(uintptr_t range_start, uintptr_t range_end, uint32_t timeout_ms) {
+  if (!range_start || range_end <= range_start) return true;
+  const ULONGLONG deadline = GetTickCount64() + timeout_ms;
+  while (true) {
+    auto suspended = SuspendOtherThreads();
+    bool any_inside = false;
+    for (const auto& t : suspended) {
+      CONTEXT ctx{};
+      ctx.ContextFlags = CONTEXT_CONTROL;
+      if (GetThreadContext(t.handle, &ctx)) {
+#if defined(_M_X64) || defined(__x86_64__)
+        const uintptr_t ip = ctx.Rip;
+#else
+        const uintptr_t ip = ctx.Eip;
+#endif
+        if (ip >= range_start && ip < range_end) {
+          any_inside = true;
+          break;
+        }
+      }
+    }
+    ResumeAndCloseThreads(suspended);
+    if (!any_inside) return true;
+    if (GetTickCount64() >= deadline) return false;
+    Sleep(1);
+  }
+}
+
+bool InlineHook::installed() const noexcept { return impl_ && impl_->installed; }
+uintptr_t InlineHook::target() const noexcept { return impl_ ? impl_->receipt.target : 0; }
+uintptr_t InlineHook::trampoline() const noexcept { return impl_ ? impl_->receipt.trampoline : 0; }
+
+const HookReceipt& InlineHook::Receipt() const noexcept {
+  static const HookReceipt kEmpty{};
+  return impl_ ? impl_->receipt : kEmpty;
+}
+
+Status InlineHook::VerifyIntegrity() const {
+  if (!impl_) return Status::Error(StatusCode::NotHooked, "InlineHook not initialized");
+  return impl_->receipt.VerifyIntegrity();
+}
+
+lifecycle::CallbackRundown& InlineHook::Rundown() noexcept {
+  if (!impl_) impl_ = std::make_unique<Impl>();
+  return impl_->rundown;
+}
+
+}  // namespace xhook::hooks

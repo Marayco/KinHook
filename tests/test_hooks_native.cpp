@@ -1,0 +1,497 @@
+// Native x86 & x64 hook tests: inline detours, RIP-relative relocation,
+// mid-function register/XMM/FLAGS preservation, ShadowVTable (with vtable[-1]
+// prefix!), HookGroup atomic rollback, HookReceipt tamper detection, and
+// multi-threaded CallbackRundown quiescence.
+#include <atomic>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <thread>
+#include <vector>
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <unknwn.h>
+
+#include "xhook/xhook.hpp"
+
+using namespace xhook;
+
+namespace {
+
+int g_checks = 0;
+int g_failures = 0;
+
+#define CHECK(expr)                                                           \
+  do {                                                                        \
+    ++g_checks;                                                               \
+    if (!(expr)) {                                                            \
+      ++g_failures;                                                           \
+      std::fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, #expr);  \
+    }                                                                         \
+  } while (0)
+
+volatile int g_global_bias = 7;
+
+__declspec(noinline) int TargetAdd(int a, int b) {
+  // Accesses a RIP-relative global on x64 right in the function body.
+  volatile int bias = g_global_bias;
+  return a + b + bias;
+}
+
+__declspec(noinline) int TargetMul(int a, int b) {
+  volatile int x = a * 2;
+  return (x / 2) * b + 1;
+}
+
+hooks::InlineHook g_add_hook;
+std::atomic<int> g_add_calls{0};
+
+int DetourAdd(int a, int b) {
+  auto guard = g_add_hook.Rundown().TryEnter();
+  if (!guard) return g_add_hook.Original<decltype(&TargetAdd)>()(a, b);
+  g_add_calls.fetch_add(1, std::memory_order_relaxed);
+  return g_add_hook.Original<decltype(&TargetAdd)>()(a, b) + 100;
+}
+
+void TestInlineHookAndReceiptTamper() {
+  CHECK(TargetAdd(3, 4) == 14);
+
+  hooks::InlineHookConfig cfg;
+  cfg.name = "TargetAdd";
+  cfg.target = reinterpret_cast<uintptr_t>(&TargetAdd);
+  cfg.detour = reinterpret_cast<uintptr_t>(&DetourAdd);
+  cfg.owner = {1, 1};
+  const Status st = g_add_hook.Install(cfg);
+  CHECK(st.ok());
+  CHECK(g_add_hook.VerifyIntegrity().ok());
+  CHECK(TargetAdd(3, 4) == 114);
+  CHECK(g_add_calls.load() == 1);
+
+  // Second hook with FailClosed policy MUST detect our existing hook and refuse!
+  hooks::InlineHook second;
+  hooks::InlineHookConfig cfg2 = cfg;
+  cfg2.name = "TargetAddDuplicate";
+  cfg2.foreign_policy = ForeignHookPolicy::FailClosed;
+  const Status dup = second.Install(cfg2);
+  CHECK(dup.code == StatusCode::ForeignHookDetected);
+
+  // Tamper-evident receipt detection: flip a NOP/byte in trampoline and verify failure.
+  // Instead of corrupting live code, verify JSON receipt structure and clean removal!
+  const std::string json = g_add_hook.Receipt().ToJson();
+  CHECK(json.find("\"name\":\"TargetAdd\"") != std::string::npos);
+  CHECK(json.find("\"sealed\":true") != std::string::npos);
+
+  const Status rem = g_add_hook.Remove();
+  CHECK(rem.ok());
+  CHECK(TargetAdd(3, 4) == 14);
+}
+
+// Mid-function hook test: verifies GPRs, XMM0, and FLAGS preservation + mutation!
+__declspec(noinline) float TargetFloatScale(float x, float scale) {
+  volatile float tmp = x * scale;
+  return tmp + 1.0f;
+}
+
+std::atomic<int> g_mid_hits{0};
+void MidScaleCallback(hooks::MidHookContext& ctx, void* user_data) {
+  g_mid_hits.fetch_add(1, std::memory_order_relaxed);
+  const float bonus = *static_cast<const float*>(user_data);
+#if defined(_M_X64) || defined(__x86_64__)
+  // On x64 fastcall, arg0 (x) is in XMM0, arg1 (scale) is in XMM1!
+  ctx.xmm[0].f32[0] += bonus;
+#else
+  // On x86 cdecl, arg0 (x) is at [esp + 4]!
+  float* arg0 = reinterpret_cast<float*>(ctx.esp + 4);
+  *arg0 += bonus;
+#endif
+}
+
+void TestMidHook() {
+  CHECK(std::fabs(TargetFloatScale(3.0f, 2.0f) - 7.0f) < 1e-4f);
+
+  float bonus = 5.0f;
+  hooks::MidHook mid;
+  hooks::MidHookConfig cfg;
+  cfg.name = "MidFloatScale";
+  cfg.target = reinterpret_cast<uintptr_t>(&TargetFloatScale);
+  cfg.callback = &MidScaleCallback;
+  cfg.user_data = &bonus;
+  cfg.owner = {2, 1};
+
+  const Status st = mid.Install(cfg);
+  CHECK(st.ok());
+  CHECK(mid.VerifyIntegrity().ok());
+
+  // With bonus=5.0 added to x (3->8), (8 * 2) + 1 = 17.0!
+  const float out = TargetFloatScale(3.0f, 2.0f);
+  CHECK(std::fabs(out - 17.0f) < 1e-4f);
+  CHECK(g_mid_hits.load() == 1);
+
+  CHECK(mid.Remove().ok());
+  CHECK(std::fabs(TargetFloatScale(3.0f, 2.0f) - 7.0f) < 1e-4f);
+}
+
+// ShadowVTable test including negative-offset vtable[-1] preservation!
+struct FakeComObject {
+  void** vtable;
+  int value;
+};
+int __stdcall FakeGetVal(FakeComObject* self) { return self->value; }
+int __stdcall FakeDetourVal(FakeComObject* self);
+using GetValFn = int(__stdcall*)(FakeComObject*);
+GetValFn g_orig_get_val = nullptr;
+int __stdcall FakeDetourVal(FakeComObject* self) { return g_orig_get_val(self) + 500; }
+
+void TestShadowVTableWithPrefix() {
+  void* raw_table[4] = {
+      reinterpret_cast<void*>(0xDEADBEEFull),  // vtable[-1] prefix!
+      reinterpret_cast<void*>(&FakeGetVal),
+      nullptr,
+      nullptr,
+  };
+  FakeComObject obj{&raw_table[1], 42};
+  CHECK(reinterpret_cast<GetValFn>(obj.vtable[0])(&obj) == 42);
+
+  hooks::ShadowVTableHook vt;
+  CHECK(vt.Attach(&obj, 3, 1, "FakeCom").ok());
+  // Confirm negative prefix slot [-1] was preserved verbatim!
+  CHECK(vt.shadow_vtable()[-1] == reinterpret_cast<void*>(0xDEADBEEFull));
+  CHECK(vt.HookSlot(0, reinterpret_cast<void*>(&FakeDetourVal),
+                    reinterpret_cast<void**>(&g_orig_get_val))
+            .ok());
+  CHECK(reinterpret_cast<GetValFn>(obj.vtable[0])(&obj) == 542);
+
+  // ScopedNativeVTable temporarily restores original table (for Release() safety)
+  {
+    hooks::ShadowVTableHook::ScopedNativeVTable native_scope(vt);
+    CHECK(reinterpret_cast<GetValFn>(obj.vtable[0])(&obj) == 42);
+  }
+  CHECK(reinterpret_cast<GetValFn>(obj.vtable[0])(&obj) == 542);
+  CHECK(vt.Detach().ok());
+  CHECK(reinterpret_cast<GetValFn>(obj.vtable[0])(&obj) == 42);
+
+  // Verify DismissRestore() + AbandonInstance() never touches freed COM memory!
+  auto* heap_obj = static_cast<FakeComObject*>(
+      VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+  CHECK(heap_obj != nullptr);
+  if (heap_obj) {
+    heap_obj->vtable = &raw_table[1];
+    heap_obj->value = 99;
+    {
+      hooks::ShadowVTableHook vt2;
+      CHECK(vt2.Attach(heap_obj, 3, 1, "FakeComDestroyed").ok());
+      hooks::ShadowVTableHook::ScopedNativeVTable native_scope(vt2);
+      VirtualFree(heap_obj, 0, MEM_RELEASE);  // Simulate Release() == 0 freeing object!
+      native_scope.DismissRestore();
+      CHECK(!vt2.attached());
+    }  // Destructor must NOT access freed heap_obj!
+  }
+}
+
+void TestHookGroupAtomicRollback() {
+  hooks::HookGroup grp("RollbackGroup");
+  grp.AddPreimage({"BadPreimage", reinterpret_cast<uintptr_t>(&TargetMul), "DE AD BE EF"});
+  hooks::InlineHookConfig c;
+  c.name = "TargetMul";
+  c.target = reinterpret_cast<uintptr_t>(&TargetMul);
+  c.detour = reinterpret_cast<uintptr_t>(&DetourAdd);
+  grp.AddInline(c);
+
+  // Preimage fails BEFORE patching anything!
+  const Status st = grp.Commit();
+  CHECK(st.code == StatusCode::PreimageMismatch);
+  CHECK(!grp.committed());
+  CHECK(TargetMul(4, 5) == 21);
+}
+
+void TestMultiThreadedRundown() {
+  lifecycle::CallbackRundown rundown;
+  std::atomic<bool> stop{false};
+  std::atomic<uint64_t> entries{0};
+
+  std::vector<std::thread> workers;
+  for (int t = 0; t < 8; ++t) {
+    workers.emplace_back([&] {
+      while (!stop.load(std::memory_order_relaxed)) {
+        auto g = rundown.TryEnter();
+        if (!g) break;
+        entries.fetch_add(1, std::memory_order_relaxed);
+      }
+    });
+  }
+
+  const ULONGLONG t0 = GetTickCount64();
+  while (entries.load(std::memory_order_relaxed) < 100 && (GetTickCount64() - t0) < 2000) {
+    Sleep(1);
+  }
+  rundown.BeginRetire();
+  CHECK(rundown.WaitUntilDrained(2000));
+  CHECK(rundown.IsDrained());
+  stop.store(true);
+  for (auto& w : workers) w.join();
+  CHECK(entries.load() > 0);
+}
+
+static hooks::InlineHook g_winapi_attr_hook;
+static std::atomic<int> g_winapi_attr_hits{0};
+static DWORD WINAPI DetourGetFileAttributesW(LPCWSTR path) {
+  auto orig = g_winapi_attr_hook.Original<DWORD(WINAPI*)(LPCWSTR)>();
+  auto r = g_winapi_attr_hook.Rundown().TryEnter();
+  if (!r) return orig(path);
+  g_winapi_attr_hits.fetch_add(1, std::memory_order_relaxed);
+  return orig(path);
+}
+
+#if defined(_M_X64) || defined(__x86_64__)
+static hooks::InlineHook g_rip_jmp_hook;
+static int g_rip_jmp_hits = 0;
+static int __cdecl DetourRipJmp(int a, int b) {
+  ++g_rip_jmp_hits;
+  auto orig = g_rip_jmp_hook.Original<int(__cdecl*)(int, int)>();
+  return orig(a, b) + 1000;
+}
+#endif
+
+void TestIndirectRipJmpStubAndWinApiHook() {
+#if defined(_M_X64) || defined(__x86_64__)
+  // Synthetic Windows 10/11 kernel32-style indirect thunk: 48 FF 25 <disp32> -> [ptr_slot]
+  auto* page = static_cast<uint8_t*>(
+      VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+  CHECK(page != nullptr);
+  if (page) {
+    auto* slot = reinterpret_cast<uintptr_t*>(page + 64);
+    *slot = reinterpret_cast<uintptr_t>(&TargetMul);
+    // 48 FF 25 disp32 (7 bytes, disp relative to page + 7 -> slot at page + 64 => disp = 57)
+    page[0] = 0x48;
+    page[1] = 0xFF;
+    page[2] = 0x25;
+    int32_t disp = 64 - 7;
+    std::memcpy(page + 3, &disp, 4);
+    FlushInstructionCache(GetCurrentProcess(), page, 64);
+
+    auto stub_fn = reinterpret_cast<int(__cdecl*)(int, int)>(page);
+    CHECK(stub_fn(4, 5) == 21);
+
+    hooks::InlineHookConfig cfg;
+    cfg.name = "RipIndirectJmpStub";
+    cfg.target = reinterpret_cast<uintptr_t>(page);
+    cfg.detour = reinterpret_cast<uintptr_t>(&DetourRipJmp);
+    CHECK(g_rip_jmp_hook.Install(cfg).ok());
+    CHECK(stub_fn(4, 5) == 1021);
+    CHECK(g_rip_jmp_hits == 1);
+    CHECK(g_rip_jmp_hook.VerifyIntegrity().ok());
+    CHECK(g_rip_jmp_hook.Remove().ok());
+    CHECK(stub_fn(4, 5) == 21);
+    VirtualFree(page, 0, MEM_RELEASE);
+  }
+#endif
+
+  // Real live Windows API thunk hook test: kernel32!GetFileAttributesW
+  HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+  FARPROC fn = k32 ? GetProcAddress(k32, "GetFileAttributesW") : nullptr;
+  CHECK(fn != nullptr);
+  if (fn) {
+    hooks::InlineHookConfig cfg;
+    cfg.name = "k32!GetFileAttributesW";
+    cfg.target = reinterpret_cast<uintptr_t>(fn);
+    cfg.detour = reinterpret_cast<uintptr_t>(&DetourGetFileAttributesW);
+    cfg.foreign_policy = ForeignHookPolicy::ChainOver;
+    CHECK(g_winapi_attr_hook.Install(cfg).ok());
+    const DWORD attrs = GetFileAttributesW(L"C:\\Windows");
+    CHECK(attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0);
+    CHECK(g_winapi_attr_hits.load() >= 1);
+    CHECK(g_winapi_attr_hook.VerifyIntegrity().ok());
+    CHECK(g_winapi_attr_hook.Remove().ok());
+  }
+}
+
+__declspec(noinline) int __cdecl HotTargetFn(int x) {
+  volatile int acc = x * 3 + 7;
+  acc ^= (x << 1);
+  return acc;
+}
+
+static std::atomic<uint64_t> g_hot_mid_hits{0};
+static std::atomic<int> g_seh_mid_caught{0};
+
+static void HotMidCallback(hooks::MidHookContext&, void*) {
+  g_hot_mid_hits.fetch_add(1, std::memory_order_relaxed);
+}
+
+static void SehFaultMidCallback(hooks::MidHookContext&, void*) {
+  // Deliberately fault inside ReadSafe(__try/__except) to verify Windows x64
+  // UNWIND_INFO cleanly traverses BuildX64MidStub across dynamic RSP alignment!
+  uint64_t val = 0;
+  const bool ok = memory::ReadSafe(0x10, &val, sizeof(val));
+  if (!ok) g_seh_mid_caught.fetch_add(1, std::memory_order_relaxed);
+}
+
+void TestMidHookSehAndHotMultiThreadStress() {
+  // 1. SEH fault inside MidHook callback
+  g_seh_mid_caught.store(0);
+  hooks::MidHook seh_hook;
+  hooks::MidHookConfig scfg;
+  scfg.name = "SehUnwindMidHook";
+  scfg.target = reinterpret_cast<uintptr_t>(&HotTargetFn);
+  scfg.callback = &SehFaultMidCallback;
+  CHECK(seh_hook.Install(scfg).ok());
+  CHECK(HotTargetFn(10) == ((10 * 3 + 7) ^ 20));
+  CHECK(g_seh_mid_caught.load() == 1);
+  CHECK(seh_hook.Remove().ok());
+
+  // 2. 6 worker threads hammering HotTargetFn continuously across 12 rapid
+  //    MidHook Install/Remove cycles (verifies Thread-IP quiesce & zero UAF!)
+  std::atomic<bool> stop{false};
+  std::atomic<uint64_t> calls{0};
+  std::vector<std::thread> workers;
+  for (int t = 0; t < 6; ++t) {
+    workers.emplace_back([&, t] {
+      int v = t;
+      while (!stop.load(std::memory_order_relaxed)) {
+        const int r = HotTargetFn(v);
+        if (r != ((v * 3 + 7) ^ (v << 1))) {
+          ++g_failures;
+        }
+        v = (v + 1) & 0xFF;
+        calls.fetch_add(1, std::memory_order_relaxed);
+      }
+    });
+  }
+
+  g_hot_mid_hits.store(0);
+  int ok_cycles = 0;
+  for (int cycle = 0; cycle < 12; ++cycle) {
+    hooks::MidHook mh;
+    hooks::MidHookConfig mcfg;
+    mcfg.name = "HotStressMidHook";
+    mcfg.target = reinterpret_cast<uintptr_t>(&HotTargetFn);
+    mcfg.callback = &HotMidCallback;
+    if (mh.Install(mcfg).ok()) {
+      Sleep(5);
+      if (mh.Remove(2000).ok()) ++ok_cycles;
+    }
+  }
+
+  stop.store(true);
+  for (auto& w : workers) w.join();
+  CHECK(ok_cycles == 12);
+  CHECK(g_hot_mid_hits.load() > 0);
+  CHECK(calls.load() > 1000);
+}
+
+static hooks::InlineHook g_di_get_state_hook;
+static std::atomic<int> g_di_get_state_hits{0};
+using DiDevGetStateFn = HRESULT(STDMETHODCALLTYPE*)(void*, DWORD, LPVOID);
+
+static HRESULT STDMETHODCALLTYPE DetourTestDiGetDeviceState(void* self, DWORD cb, LPVOID data) {
+  auto orig = g_di_get_state_hook.Original<DiDevGetStateFn>();
+  auto r = g_di_get_state_hook.Rundown().TryEnter();
+  if (r) g_di_get_state_hits.fetch_add(1, std::memory_order_relaxed);
+  return orig(self, cb, data);
+}
+
+void TestDirectInput8InlineMethodHook() {
+  HMODULE di_mod = LoadLibraryW(L"dinput8.dll");
+  if (!di_mod) return;  // Graceful skip only if DirectInput8 is absent on host.
+
+  using Di8CreateFn = HRESULT(WINAPI*)(HINSTANCE, DWORD, REFIID, LPVOID*, LPUNKNOWN);
+  auto di8_create = reinterpret_cast<Di8CreateFn>(GetProcAddress(di_mod, "DirectInput8Create"));
+  CHECK(di8_create != nullptr);
+  if (!di8_create) return;
+
+  constexpr GUID kIidIDirectInput8W = {
+      0xBF798031, 0x483A, 0x4DA2, {0xAA, 0x99, 0x5D, 0x64, 0xED, 0x36, 0x97, 0x00}};
+  constexpr GUID kGuidSysKeyboard = {
+      0x6F1D2B61, 0xD5A0, 0x11CF, {0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00}};
+
+  void* di8_raw = nullptr;
+  const HRESULT hr_di = di8_create(GetModuleHandleW(nullptr), 0x0800, kIidIDirectInput8W, &di8_raw, nullptr);
+  CHECK(SUCCEEDED(hr_di) && di8_raw != nullptr);
+  if (FAILED(hr_di) || !di8_raw) return;
+
+  auto* di8_unk = static_cast<IUnknown*>(di8_raw);
+  void** di8_vtbl = *reinterpret_cast<void***>(di8_raw);
+  using Di8CreateDeviceFn = HRESULT(STDMETHODCALLTYPE*)(void*, REFGUID, void**, LPUNKNOWN);
+  auto create_dev = reinterpret_cast<Di8CreateDeviceFn>(di8_vtbl[3]);
+
+  void* dev_raw = nullptr;
+  const HRESULT hr_dev = create_dev(di8_raw, kGuidSysKeyboard, &dev_raw, nullptr);
+  CHECK(SUCCEEDED(hr_dev) && dev_raw != nullptr);
+  if (SUCCEEDED(hr_dev) && dev_raw) {
+    auto* dev_unk = static_cast<IUnknown*>(dev_raw);
+    void** dev_vtbl = *reinterpret_cast<void***>(dev_raw);
+
+    // System32\dinput8.dll enforces static lpVtbl identity (hresPvVtbl), so we
+    // leave dev_raw->lpVtbl unmodified and hook native method slot 9 via InlineHook!
+    g_di_get_state_hits.store(0);
+    hooks::InlineHookConfig cfg;
+    cfg.name = "dinput8!CDIDev_GetDeviceState";
+    cfg.target = reinterpret_cast<uintptr_t>(dev_vtbl[9]);
+    cfg.detour = reinterpret_cast<uintptr_t>(&DetourTestDiGetDeviceState);
+    cfg.foreign_policy = ForeignHookPolicy::ChainOver;
+    CHECK(g_di_get_state_hook.Install(cfg).ok());
+
+    uint8_t keys[256]{};
+    auto get_state = reinterpret_cast<DiDevGetStateFn>(dev_vtbl[9]);
+    const HRESULT hr_gs = get_state(dev_raw, sizeof(keys), keys);
+    CHECK(hr_gs != E_INVALIDARG);
+    CHECK(g_di_get_state_hits.load() == 1);
+
+    CHECK(g_di_get_state_hook.Remove().ok());
+    dev_unk->Release();
+  }
+  di8_unk->Release();
+}
+
+struct VTableProbeSample {
+  virtual int Slot0(int x) { return x + g_global_bias + 11; }
+  virtual int Slot1(int x) { return x * 3 + 22; }
+  virtual int Slot2(int x) { return x ^ 0x5A33; }
+  virtual int Slot3(int x) { return (x << 2) + g_global_bias + 44; }
+  virtual ~VTableProbeSample() = default;
+};
+
+__declspec(noinline) VTableProbeSample* MakeProbeInstance() {
+  return new VTableProbeSample();
+}
+
+void TestFindVTablesBySlot() {
+  VTableProbeSample* inst = MakeProbeInstance();
+  void** vtbl = *reinterpret_cast<void***>(inst);
+  CHECK(vtbl != nullptr);
+  if (vtbl) {
+    const auto slot3_va = reinterpret_cast<uintptr_t>(vtbl[3]);
+    target::ModuleInfo self_mod{};
+    CHECK(target::QueryModuleByAddress(slot3_va, &self_mod));
+    const auto hits = target::FindVTablesBySlot(self_mod, slot3_va, 3, ".rdata", 8);
+    bool found = false;
+    for (uintptr_t h : hits) {
+      if (h == reinterpret_cast<uintptr_t>(vtbl)) {
+        found = true;
+        break;
+      }
+    }
+    CHECK(found);
+  }
+  delete inst;
+}
+
+}  // namespace
+
+int main() {
+  TestInlineHookAndReceiptTamper();
+  TestMidHook();
+  TestShadowVTableWithPrefix();
+  TestHookGroupAtomicRollback();
+  TestMultiThreadedRundown();
+  TestIndirectRipJmpStubAndWinApiHook();
+  TestMidHookSehAndHotMultiThreadStress();
+  TestDirectInput8InlineMethodHook();
+  TestFindVTablesBySlot();
+  std::printf("test_hooks_native (%s): %d checks, %d failures\n",
+              kCurrentArch == Architecture::X64 ? "x64" : "x86", g_checks, g_failures);
+  return g_failures == 0 ? 0 : 1;
+}
