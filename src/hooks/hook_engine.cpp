@@ -7,6 +7,7 @@
 #include <tlhelp32.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <limits>
 #include <vector>
@@ -418,6 +419,7 @@ Status BuildRelocatedTrampoline(uintptr_t target, uintptr_t trampoline_base,
 }  // namespace
 
 struct InlineHook::Impl {
+  std::atomic<uintptr_t> original{0};
   bool installed{false};
   void* alloc_page{nullptr};
   size_t alloc_size{0};
@@ -520,6 +522,26 @@ Status InlineHook::Install(const InlineHookConfig& config) {
   EmitRel32Jump(patched, config.target, patch_dest);
   while (patched.size() < plan.stolen_bytes) patched.push_back(0x90);
 
+  HookReceipt receipt;
+  receipt.name = config.name.empty() ? ("inline@" + HexAddress(config.target)) : config.name;
+  receipt.kind = HookKind::InlineDetour;
+  receipt.owner = config.owner;
+  receipt.target = config.target;
+  receipt.detour = config.detour;
+  receipt.trampoline = tramp_base;
+  receipt.relay = relay_addr;
+  receipt.stolen_bytes = plan.stolen_bytes;
+  receipt.original_bytes = std::move(plan.original_bytes);
+  receipt.patched_bytes = std::move(patched);
+  receipt.trampoline_bytes = std::move(plan.trampoline_code);
+  receipt.foreign_before = foreign;
+  receipt.sealed = true;
+  receipt.active = true;
+  Status success = Status::Ok("Inline hook installed");
+  receipt.last_status = success;
+
+  if (!impl_) impl_ = std::make_unique<Impl>();
+  impl_->rundown.Reset();
   // Switch page protection, suspend threads, fix IPs, write patch, flush icache.
   DWORD old_protect = 0;
   if (!VirtualProtect(reinterpret_cast<void*>(config.target), plan.stolen_bytes,
@@ -530,13 +552,22 @@ Status InlineHook::Install(const InlineHookConfig& config) {
                          "VirtualProtect failed on target " + HexAddress(config.target), err);
   }
 
+  impl_->receipt = std::move(receipt);
+  impl_->alloc_page = page;
+  impl_->alloc_size = kPageAlloc;
+  impl_->suspend_threads = config.suspend_threads;
+  impl_->installed = true;
+  const auto& patch_bytes = impl_->receipt.patched_bytes;
   std::vector<SuspendedThread> suspended;
   if (config.suspend_threads) suspended = SuspendOtherThreads();
 
-  std::memcpy(reinterpret_cast<void*>(config.target), patched.data(), patched.size());
-  FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<void*>(config.target),
-                        patched.size());
+  // A detour can run before Install returns. Publish the callable original
+  // before routing any caller into the detour, independently of receipt creation.
   FlushInstructionCache(GetCurrentProcess(), page, kPageAlloc);
+  impl_->original.store(tramp_base, std::memory_order_release);
+  std::memcpy(reinterpret_cast<void*>(config.target), patch_bytes.data(), patch_bytes.size());
+  FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<void*>(config.target),
+                        patch_bytes.size());
 
   if (config.suspend_threads) {
     FixupSuspendedThreadIps(suspended, config.target, config.target + plan.stolen_bytes,
@@ -547,31 +578,7 @@ Status InlineHook::Install(const InlineHookConfig& config) {
   DWORD ignored = 0;
   VirtualProtect(reinterpret_cast<void*>(config.target), plan.stolen_bytes, old_protect, &ignored);
 
-  if (!impl_) impl_ = std::make_unique<Impl>();
-  impl_->installed = true;
-  impl_->alloc_page = page;
-  impl_->alloc_size = kPageAlloc;
-  impl_->suspend_threads = config.suspend_threads;
-  impl_->rundown.Reset();
-
-  auto& r = impl_->receipt;
-  r = HookReceipt{};
-  r.name = config.name.empty() ? ("inline@" + HexAddress(config.target)) : config.name;
-  r.kind = HookKind::InlineDetour;
-  r.owner = config.owner;
-  r.target = config.target;
-  r.detour = config.detour;
-  r.trampoline = tramp_base;
-  r.relay = relay_addr;
-  r.stolen_bytes = plan.stolen_bytes;
-  r.original_bytes = std::move(plan.original_bytes);
-  r.patched_bytes = std::move(patched);
-  r.trampoline_bytes = std::move(plan.trampoline_code);
-  r.foreign_before = foreign;
-  r.sealed = true;
-  r.active = true;
-  r.last_status = Status::Ok("Inline hook installed");
-  return r.last_status;
+  return success;
 }
 
 Status InlineHook::Remove(uint32_t drain_timeout_ms) {
@@ -624,6 +631,7 @@ Status InlineHook::Remove(uint32_t drain_timeout_ms) {
                                     "trampoline; page retained to prevent use-after-free");
       return r.last_status;
     }
+    impl_->original.store(0, std::memory_order_release);
     VirtualFree(impl_->alloc_page, 0, MEM_RELEASE);
     impl_->alloc_page = nullptr;
     impl_->alloc_size = 0;
@@ -662,7 +670,9 @@ bool WaitUntilNoThreadInRange(uintptr_t range_start, uintptr_t range_end, uint32
 
 bool InlineHook::installed() const noexcept { return impl_ && impl_->installed; }
 uintptr_t InlineHook::target() const noexcept { return impl_ ? impl_->receipt.target : 0; }
-uintptr_t InlineHook::trampoline() const noexcept { return impl_ ? impl_->receipt.trampoline : 0; }
+uintptr_t InlineHook::trampoline() const noexcept {
+  return impl_ ? impl_->original.load(std::memory_order_acquire) : 0;
+}
 
 const HookReceipt& InlineHook::Receipt() const noexcept {
   static const HookReceipt kEmpty{};

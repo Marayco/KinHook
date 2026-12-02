@@ -46,6 +46,8 @@ class InlineHook {
 
   bool installed() const noexcept;
   uintptr_t target() const noexcept;
+  // Available from the first detour callback, including during Install.
+  // Cleared when Remove reclaims the trampoline.
   uintptr_t trampoline() const noexcept;
 
   template <typename Fn>

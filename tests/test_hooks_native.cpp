@@ -47,7 +47,12 @@ __declspec(noinline) int TargetMul(int a, int b) {
 }
 
 hooks::InlineHook g_add_hook;
+hooks::InlineHook g_second_observer;
 std::atomic<int> g_add_calls{0};
+
+int DetourSecondObserver(int a, int b) {
+  return g_second_observer.Original<decltype(&TargetAdd)>()(a, b) + 1;
+}
 
 int DetourAdd(int a, int b) {
   auto guard = g_add_hook.Rundown().TryEnter();
@@ -78,6 +83,14 @@ void TestInlineHookAndReceiptTamper() {
   const Status dup = second.Install(cfg2);
   CHECK(dup.code == StatusCode::ForeignHookDetected);
 
+  cfg2.detour = reinterpret_cast<uintptr_t>(&DetourSecondObserver);
+  cfg2.foreign_policy = ForeignHookPolicy::ChainOver;
+  const Status chained = g_second_observer.Install(cfg2);
+  CHECK(chained.ok());
+  CHECK(TargetAdd(3, 4) == 115);
+  CHECK(g_second_observer.Remove().ok());
+  CHECK(TargetAdd(3, 4) == 114);
+
   // Tamper-evident receipt detection: flip a NOP/byte in trampoline and verify failure.
   // Instead of corrupting live code, verify JSON receipt structure and clean removal!
   const std::string json = g_add_hook.Receipt().ToJson();
@@ -86,7 +99,45 @@ void TestInlineHookAndReceiptTamper() {
 
   const Status rem = g_add_hook.Remove();
   CHECK(rem.ok());
+  CHECK(g_add_hook.trampoline() == 0);
   CHECK(TargetAdd(3, 4) == 14);
+}
+
+hooks::InlineHook g_forward_hook;
+std::atomic<unsigned> g_forward_calls{0};
+
+int DetourForward(int a, int b) {
+  const auto original = g_forward_hook.Original<decltype(&TargetMul)>();
+  g_forward_calls.fetch_add(1, std::memory_order_relaxed);
+  return original ? original(a, b) : -1;
+}
+
+void TestOriginalDuringInstall() {
+  // Workers run before activation and join before removal. No caller can
+  // legally observe a missing original during that interval.
+  std::atomic<bool> ready{false}, stop{false}, bad_result{false};
+  std::thread caller([&] {
+    decltype(&TargetMul) volatile call = &TargetMul;
+    ready.store(true);
+    while (!stop.load()) {
+      if (call(3, 4) != 13) bad_result.store(true);
+    }
+  });
+  while (!ready.load()) std::this_thread::yield();
+  hooks::InlineHookConfig config;
+  config.name = "ConcurrentForward";
+  config.target = reinterpret_cast<uintptr_t>(&TargetMul);
+  config.detour = reinterpret_cast<uintptr_t>(&DetourForward);
+  const Status installed = g_forward_hook.Install(config);
+  CHECK(installed.ok());
+  const auto deadline = GetTickCount64() + 2000;
+  while (installed && !g_forward_calls.load() && GetTickCount64() < deadline)
+    std::this_thread::yield();
+  stop.store(true);
+  caller.join();
+  CHECK(g_forward_calls.load() > 0);
+  CHECK(!bad_result.load());
+  CHECK(g_forward_hook.Remove().ok());
 }
 
 // Mid-function hook test: verifies GPRs, XMM0, and FLAGS preservation + mutation!
@@ -483,6 +534,7 @@ void TestFindVTablesBySlot() {
 
 int main() {
   TestInlineHookAndReceiptTamper();
+  TestOriginalDuringInstall();
   TestMidHook();
   TestShadowVTableWithPrefix();
   TestHookGroupAtomicRollback();
