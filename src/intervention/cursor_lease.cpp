@@ -139,7 +139,7 @@ int WINAPI DetourShowCursor(BOOL show) {
 
 HCURSOR ResolveCursorHandle(void* preferred_hcursor) noexcept {
   return preferred_hcursor ? reinterpret_cast<HCURSOR>(preferred_hcursor)
-                           : LoadCursorW(nullptr, IDC_ARROW);
+                           : LoadCursor(nullptr, IDC_ARROW);
 }
 
 int CallOrigShowCursor(BOOL show) noexcept {
@@ -196,7 +196,7 @@ Status CursorLeaseController::Install(const CursorLeaseConfig& cfg) {
   }
 
   HMODULE user32 = GetModuleHandleW(L"user32.dll");
-  if (!user32) return Status::Fail("user32.dll not loaded");
+  if (!user32) return Status::Error(StatusCode::DependencyUnavailable, "user32.dll not loaded");
 
   g_group = std::make_unique<hooks::HookGroup>("CursorLease");
   auto add_api = [&](const char* sym, void* detour) -> hooks::InlineHook* {

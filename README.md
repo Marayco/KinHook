@@ -21,9 +21,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build.ps1 -Arch both
 ```
 
 ### Verification Suites (Synthetic & Local Native Harness)
+
+CMake 3.24+ consumers can build the static library from source with
+`add_subdirectory(path/to/xHook xhook-build)` and link `xhook::xhook`.
+Use the static MSVC runtime (/MT or /MTd) in the consuming target.
+
 - `test_handoff_lease.exe` (42 checks on x64 & x86): competing-owner arbitration, all 6 engine-write preservation schedules + both negative controls, safe release completion ordering, in-callback release, stale-generation isolation, and restoration-fault latching.
-- `test_hooks_native.exe` (66 checks on x64, 58 checks on x86): live inline detour + RIP-relative relocation + x64 `48 FF 25` indirect thunk, foreign-hook fail-closed detection, mid-function XMM/register preservation + hot attach/remove stress, shadow vtable with `vtable[-1]` prefix preservation + `AbandonInstance()`, `FindVTablesBySlot`, live `dinput8` native-vtable `InlineHook`, atomic `HookGroup` preimage rollback, and 8-worker `CallbackRundown` quiescence.
-- `test_interventions.exe` (82 checks on x64 & x86): `DemandRegistry`, `ObservationChannel`, `SampleBarrier`, `CallScopeStack`, `SafePointQueue`, `ReadBatchSafe`, allocation-free `ModuleTable::IsInModule`, and live `InputIsolationController` / `ScopedInputIsolationLease` (`user32` hooks + `PulseVirtualKey` + `PostSyntheticRawKey` + per-channel call telemetry).
+- `test_hooks_native.exe` (75 checks on x64, 67 checks on x86): live inline detour + RIP-relative relocation + x64 `48 FF 25` indirect thunk, foreign-hook fail-closed detection, mid-function XMM/register preservation + hot attach/remove stress, shadow vtable with `vtable[-1]` prefix preservation + `AbandonInstance()`, `FindVTablesBySlot`, live `dinput8` native-vtable `InlineHook`, atomic `HookGroup` preimage rollback, and 8-worker `CallbackRundown` quiescence.
+- `test_interventions.exe` (103 checks on x64 & x86): `DemandRegistry`, `ObservationChannel`, `SampleBarrier`, `CallScopeStack`, `SafePointQueue`, `ReadBatchSafe`, allocation-free `ModuleTable::IsInModule`, and live `InputIsolationController` / `ScopedInputIsolationLease` (`user32` hooks + `PulseVirtualKey` + `PostSyntheticRawKey` + per-channel call telemetry).
 
 ## First Real-World Validation Target
 - `Syndacite-Director` (`F:\Development\Projects\Syndacite-Director`) — native x64 cinematics toolkit for Assassin's Creed Syndicate (AnvilNext 2.0 / D3D11 / `.UBX1` runtime-unpacked PE, 100% zero-`.text`-byte architecture using heap `ShadowVTableHook` + `FindVTablesBySlot` + external OS/DirectInput hooks).

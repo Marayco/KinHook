@@ -43,7 +43,7 @@ function Build-Arch([string]$targetArch) {
 
   $cmdLines = @()
   $cmdLines += "@echo off"
-  $cmdLines += "set PATH=C:\Windows\System32;C:\Windows;C:\Windows\System32\Wbem"
+  $cmdLines += "set `"PATH=$(Split-Path -Parent $vswhere);%SystemRoot%\System32;%SystemRoot%;%SystemRoot%\System32\Wbem`""
   $cmdLines += "call `"$vcvars`" $vcvarsArg >nul || exit /b 1"
 
   # Compile Zydis once (cached if already built)
@@ -88,4 +88,5 @@ function Build-Arch([string]$targetArch) {
 
 if ($Arch -eq 'both' -or $Arch -eq 'x64') { Build-Arch 'x64' }
 if ($Arch -eq 'both' -or $Arch -eq 'x86') { Build-Arch 'x86' }
-Write-Host "=== XHook build & tests PASSED ===" -ForegroundColor Green
+if ($RunTests) { Write-Host "=== XHook build & tests PASSED ===" -ForegroundColor Green }
+else { Write-Host "=== XHook build PASSED (tests skipped) ===" -ForegroundColor Green }
