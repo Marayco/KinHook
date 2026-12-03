@@ -2,6 +2,7 @@
 // mid-function register/XMM/FLAGS preservation, ShadowVTable (with vtable[-1]
 // prefix!), HookGroup atomic rollback, HookReceipt tamper detection, and
 // multi-threaded CallbackRundown quiescence.
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -532,6 +533,64 @@ void TestFindVTablesBySlot() {
 
 }  // namespace
 
+#if defined(_M_X64) || defined(__x86_64__)
+// A streamed game can leave no free allocation block near its image. Reserve every
+// free block within the former 0x70000000 search window and require the detour to
+// install from the remainder of the rel32 window, then run and remove cleanly.
+__declspec(noinline) int TargetCrowded(int a, int b) {
+  volatile int bias = 9;
+  return a - b + bias;
+}
+hooks::InlineHook g_crowded_hook;
+int DetourCrowded(int a, int b) {
+  return g_crowded_hook.Original<int (*)(int, int)>()(a, b) + 1000;
+}
+
+void TestInlineHookInCrowdedAddressSpace() {
+  const auto target = reinterpret_cast<uintptr_t>(&TargetCrowded);
+  constexpr uintptr_t kFormerRange = 0x70000000ull;
+  const uintptr_t lo = target > kFormerRange + 0x10000 ? target - kFormerRange : 0x10000;
+  const uintptr_t hi = target + kFormerRange;
+  std::vector<void*> reserved;
+  reserved.reserve(4096);
+  for (uintptr_t at = lo; at < hi;) {
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (!VirtualQuery(reinterpret_cast<void*>(at), &mbi, sizeof(mbi)) || !mbi.RegionSize) break;
+    const uintptr_t base = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+    const uintptr_t end = base + mbi.RegionSize;
+    if (mbi.State == MEM_FREE) {
+      const uintptr_t first = (base + 0xFFFF) & ~uintptr_t(0xFFFF);
+      const uintptr_t last = (std::min)(end, hi) & ~uintptr_t(0xFFFF);
+      if (first < last && reserved.size() < reserved.capacity()) {
+        if (void* block = VirtualAlloc(reinterpret_cast<void*>(first), last - first, MEM_RESERVE,
+                                       PAGE_NOACCESS))
+          reserved.push_back(block);
+      }
+    }
+    at = end;
+  }
+  CHECK(!reserved.empty());
+
+  hooks::InlineHookConfig cfg;
+  cfg.name = "TargetCrowded";
+  cfg.target = target;
+  cfg.detour = reinterpret_cast<uintptr_t>(&DetourCrowded);
+  const Status st = g_crowded_hook.Install(cfg);
+  CHECK(st.ok());
+  if (st.ok()) {
+    const uintptr_t trampoline = g_crowded_hook.trampoline();
+    const uintptr_t distance = trampoline > target ? trampoline - target : target - trampoline;
+    CHECK(distance >= kFormerRange - 0x10000);  // The former window really was exhausted.
+    CHECK(distance < 0x80000000ull);
+    CHECK(TargetCrowded(20, 5) == 1024);
+    CHECK(g_crowded_hook.VerifyIntegrity().ok());
+    CHECK(g_crowded_hook.Remove().ok());
+  }
+  CHECK(TargetCrowded(20, 5) == 24);
+  for (void* block : reserved) VirtualFree(block, 0, MEM_RELEASE);
+}
+#endif
+
 int main() {
   TestInlineHookAndReceiptTamper();
   TestOriginalDuringInstall();
@@ -543,6 +602,9 @@ int main() {
   TestMidHookSehAndHotMultiThreadStress();
   TestDirectInput8InlineMethodHook();
   TestFindVTablesBySlot();
+#if defined(_M_X64) || defined(__x86_64__)
+  TestInlineHookInCrowdedAddressSpace();
+#endif
   std::printf("test_hooks_native (%s): %d checks, %d failures\n",
               kCurrentArch == Architecture::X64 ? "x64" : "x86", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;

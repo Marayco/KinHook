@@ -26,8 +26,13 @@ bool FitsInt32(int64_t delta) noexcept {
          delta <= (std::numeric_limits<int32_t>::max)();
 }
 
-// Allocates an executable page within +-2GB of `near_addr` on x64 (or anywhere
-// on x86) so a minimal 5-byte E9 rel32 patch at `near_addr` can always reach it.
+// Allocates an executable page within rel32 reach of `near_addr` on x64 (or
+// anywhere on x86) so a minimal 5-byte E9 rel32 patch at `near_addr` can reach it.
+//
+// A streamed open-world game can occupy almost every allocation block around its
+// image. The search therefore covers the whole rel32 window (2 GB minus a margin
+// for the page itself) and walks region by region outward from the target, so the
+// nearest free block wins and a nearly full window costs a few hundred queries.
 void* AllocExecutableNear(uintptr_t near_addr, size_t size) {
 #if defined(_M_X64) || defined(__x86_64__)
   SYSTEM_INFO si{};
@@ -35,41 +40,62 @@ void* AllocExecutableNear(uintptr_t near_addr, size_t size) {
   const uintptr_t gran = si.dwAllocationGranularity ? si.dwAllocationGranularity : 0x10000;
   const uintptr_t min_sys = reinterpret_cast<uintptr_t>(si.lpMinimumApplicationAddress);
   const uintptr_t max_sys = reinterpret_cast<uintptr_t>(si.lpMaximumApplicationAddress);
-  constexpr uintptr_t kMaxRange = 0x70000000ull;  // safely inside +-2GB
+  constexpr uintptr_t kMaxRange = 0x7FF00000ull;  // rel32 reach less 1 MiB of margin
 
   const uintptr_t lo =
       (near_addr > min_sys + kMaxRange) ? (near_addr - kMaxRange) : min_sys;
   const uintptr_t hi =
       (near_addr + kMaxRange < max_sys) ? (near_addr + kMaxRange) : max_sys;
+  if (size == 0 || hi < lo + size) return nullptr;
 
-  const uintptr_t aligned_center = near_addr & ~(gran - 1);
-  // Alternate outward above and below target for fast allocation.
-  for (uintptr_t step = gran; step < kMaxRange; step += gran) {
-    if (aligned_center + step <= hi) {
-      MEMORY_BASIC_INFORMATION mbi{};
-      if (VirtualQuery(reinterpret_cast<void*>(aligned_center + step), &mbi, sizeof(mbi)) &&
-          mbi.State == MEM_FREE && mbi.RegionSize >= size) {
-        const uintptr_t cand = (reinterpret_cast<uintptr_t>(mbi.BaseAddress) + gran - 1) &
-                               ~(gran - 1);
-        if (cand >= lo && cand <= hi) {
-          void* mem = VirtualAlloc(reinterpret_cast<void*>(cand), size,
-                                   MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
-          if (mem) return mem;
-        }
+  // Lowest/highest granularity-aligned base inside [lo, hi - size] that also lies
+  // in the free region [base, end). Zero when the region holds no such base.
+  const auto fit = [&](uintptr_t base, uintptr_t end, bool highest) -> uintptr_t {
+    uintptr_t first = (std::max)(base, lo);
+    first = (first + gran - 1) & ~(gran - 1);
+    uintptr_t last = (std::min)(end, hi);
+    if (last < size) return 0;
+    last = (last - size) & ~(gran - 1);
+    if (first > last || first < base) return 0;
+    return highest ? last : first;
+  };
+  const auto try_alloc = [&](uintptr_t cand) -> void* {
+    return cand ? VirtualAlloc(reinterpret_cast<void*>(cand), size, MEM_COMMIT | MEM_RESERVE,
+                               PAGE_EXECUTE_READWRITE)
+                : nullptr;
+  };
+
+  uintptr_t up = near_addr & ~(gran - 1);    // next address to query going up
+  uintptr_t down = near_addr & ~(gran - 1);  // exclusive end of the next region going down
+  bool up_done = up >= hi, down_done = down <= lo;
+  while (!up_done || !down_done) {
+    // Advance whichever cursor is currently nearer to the target.
+    const bool go_up = !up_done && (down_done || up - near_addr <= near_addr - down);
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (go_up) {
+      if (!VirtualQuery(reinterpret_cast<void*>(up), &mbi, sizeof(mbi)) || !mbi.RegionSize) {
+        up_done = true;
+        continue;
       }
-    }
-    if (aligned_center >= lo + step) {
-      MEMORY_BASIC_INFORMATION mbi{};
-      if (VirtualQuery(reinterpret_cast<void*>(aligned_center - step), &mbi, sizeof(mbi)) &&
-          mbi.State == MEM_FREE && mbi.RegionSize >= size) {
-        const uintptr_t cand = (reinterpret_cast<uintptr_t>(mbi.BaseAddress) + gran - 1) &
-                               ~(gran - 1);
-        if (cand >= lo && cand <= hi) {
-          void* mem = VirtualAlloc(reinterpret_cast<void*>(cand), size,
-                                   MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
-          if (mem) return mem;
-        }
+      const uintptr_t base = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+      const uintptr_t end = base + mbi.RegionSize;
+      if (mbi.State == MEM_FREE) {
+        if (void* mem = try_alloc(fit(base, end, false))) return mem;
       }
+      up = end;
+      if (up >= hi || end <= base) up_done = true;
+    } else {
+      if (!VirtualQuery(reinterpret_cast<void*>(down - 1), &mbi, sizeof(mbi)) || !mbi.RegionSize) {
+        down_done = true;
+        continue;
+      }
+      const uintptr_t base = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+      const uintptr_t end = base + mbi.RegionSize;
+      if (mbi.State == MEM_FREE) {
+        if (void* mem = try_alloc(fit(base, end, true))) return mem;
+      }
+      down = base;
+      if (down <= lo) down_done = true;
     }
   }
   return nullptr;
