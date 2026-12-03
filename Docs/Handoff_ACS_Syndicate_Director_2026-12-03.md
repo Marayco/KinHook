@@ -1,5 +1,11 @@
 # ACS Syndicate Director: handoff (3 Dec 2026)
 
+> **Superseded the same evening.** The project is now a git repository; the current handoff is `HANDOFF.md` on the
+> `studio-history-and-binds` branch of `m4rc3lsowhat/Syndacite-Director` (locally
+> `F:\Development\Projects\Syndacite-Director\HANDOFF.md`). Decisions D1 to D8 below were amended by rulings R1 to R31 in
+> that repository's `dev_handoff/LEDGER.md`. State at that point: world history implemented and unit tested through the hook
+> layer (2125 checks, 0 failures), a hidden live test runner with one successful hidden boot, nothing installed in the game.
+
 Work paused partway through Phase 1 to stay inside the usage limit. **Nothing from this pass is installed in the game or verified live.**
 Everything below is synthetic evidence (compiles and unit tests) unless it says otherwise. The game still runs the previous build.
 
