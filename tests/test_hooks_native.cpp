@@ -259,6 +259,70 @@ void TestHookGroupAtomicRollback() {
   CHECK(TargetMul(4, 5) == 21);
 }
 
+// A dependent commits a HookGroup when a feature is first used and commits it again
+// after a failure (Unity Director does this for its camera, HUD and actor hooks). A
+// commit that fails part way must leave nothing patched, and the same group must
+// commit once the cause is gone.
+hooks::InlineHook* g_retry_first = nullptr;
+hooks::InlineHook* g_retry_second = nullptr;
+int DetourRetryFirst(int a, int b) {
+  return g_retry_first->Original<decltype(&TargetMul)>()(a, b) + 500;
+}
+int __cdecl DetourRetrySecond() {
+  return g_retry_second->Original<int(__cdecl*)()>()() + 1;
+}
+
+void TestHookGroupRetryAfterPartialFailure() {
+  // mov eax, 42; ret. The page starts out non-executable, which fails the second install.
+  auto* page = static_cast<uint8_t*>(
+      VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+  CHECK(page != nullptr);
+  if (!page) return;
+  const uint8_t stub[] = {0xB8, 0x2A, 0x00, 0x00, 0x00, 0xC3, 0xCC, 0xCC};
+  std::memcpy(page, stub, sizeof(stub));
+  const auto call_stub = reinterpret_cast<int(__cdecl*)()>(page);
+
+  hooks::HookGroup grp("RetryGroup");
+  hooks::InlineHookConfig first;
+  first.name = "RetryFirst";
+  first.target = reinterpret_cast<uintptr_t>(&TargetMul);
+  first.detour = reinterpret_cast<uintptr_t>(&DetourRetryFirst);
+  hooks::InlineHookConfig second;
+  second.name = "RetrySecond";
+  second.target = reinterpret_cast<uintptr_t>(page);
+  second.detour = reinterpret_cast<uintptr_t>(&DetourRetrySecond);
+  g_retry_first = grp.AddInline(first);
+  g_retry_second = grp.AddInline(second);
+
+  const Status failed = grp.Commit();
+  CHECK(failed.code == StatusCode::MemoryProtectionFailed);
+  CHECK(!grp.committed());
+  CHECK(!g_retry_first->installed());  // Installed first, then rolled back.
+  CHECK(!g_retry_second->installed());
+  CHECK(TargetMul(4, 5) == 21);
+
+  DWORD old_protect = 0;
+  const bool executable =
+      VirtualProtect(page, 4096, PAGE_EXECUTE_READWRITE, &old_protect) != FALSE;
+  CHECK(executable);
+  if (executable) {
+    FlushInstructionCache(GetCurrentProcess(), page, sizeof(stub));
+    const Status retried = grp.Commit();
+    CHECK(retried.ok());
+    CHECK(grp.committed());
+    if (retried.ok()) {
+      CHECK(TargetMul(4, 5) == 521);
+      CHECK(call_stub() == 43);
+      CHECK(grp.VerifyAllIntegrity().ok());
+      CHECK(grp.Rollback().ok());
+    }
+    CHECK(!grp.committed());
+    CHECK(TargetMul(4, 5) == 21);
+    CHECK(call_stub() == 42);
+  }
+  VirtualFree(page, 0, MEM_RELEASE);
+}
+
 void TestMultiThreadedRundown() {
   lifecycle::CallbackRundown rundown;
   std::atomic<bool> stop{false};
@@ -635,6 +699,45 @@ void TestInlineHookTakesNearestFreeBlock() {
   }
   CHECK(TargetCrowded(20, 5) == 24);
 }
+// The failure Unity Director met in AC Unity: no detour page is to be had when the
+// group is committed. The commit must fail without patching, and the same group must
+// commit when it is tried again with memory available.
+hooks::InlineHook* g_alloc_retry_hook = nullptr;
+int DetourAllocRetry(int a, int b) {
+  return g_alloc_retry_hook->Original<int (*)(int, int)>()(a, b) + 2000;
+}
+
+void TestHookGroupRetryAfterAllocationFailure() {
+  const auto target = reinterpret_cast<uintptr_t>(&TargetCrowded);
+  constexpr uintptr_t kReach = 0x80000000ull;
+  const uintptr_t lo = target > kReach + 0x10000 ? target - kReach : 0x10000;
+  std::vector<void*> reserved = ReserveFreeBlocks(lo, target + kReach);
+  CHECK(!reserved.empty());
+
+  hooks::HookGroup grp("AllocationRetryGroup");
+  hooks::InlineHookConfig cfg;
+  cfg.name = "TargetCrowded";
+  cfg.target = target;
+  cfg.detour = reinterpret_cast<uintptr_t>(&DetourAllocRetry);
+  g_alloc_retry_hook = grp.AddInline(cfg);
+
+  const Status failed = grp.Commit();
+  CHECK(failed.code == StatusCode::AllocationFailed);
+  CHECK(!grp.committed());
+  CHECK(!g_alloc_retry_hook->installed());
+  CHECK(TargetCrowded(20, 5) == 24);
+
+  for (void* block : reserved) VirtualFree(block, 0, MEM_RELEASE);
+  const Status retried = grp.Commit();
+  CHECK(retried.ok());
+  CHECK(grp.committed());
+  if (retried.ok()) {
+    CHECK(TargetCrowded(20, 5) == 2024);
+    CHECK(grp.VerifyAllIntegrity().ok());
+    CHECK(grp.Rollback().ok());
+  }
+  CHECK(TargetCrowded(20, 5) == 24);
+}
 #endif
 
 int main() {
@@ -643,6 +746,7 @@ int main() {
   TestMidHook();
   TestShadowVTableWithPrefix();
   TestHookGroupAtomicRollback();
+  TestHookGroupRetryAfterPartialFailure();
   TestMultiThreadedRundown();
   TestIndirectRipJmpStubAndWinApiHook();
   TestMidHookSehAndHotMultiThreadStress();
@@ -651,6 +755,7 @@ int main() {
 #if defined(_M_X64) || defined(__x86_64__)
   TestInlineHookInCrowdedAddressSpace();
   TestInlineHookTakesNearestFreeBlock();
+  TestHookGroupRetryAfterAllocationFailure();
 #endif
   std::printf("test_hooks_native (%s): %d checks, %d failures\n",
               kCurrentArch == Architecture::X64 ? "x64" : "x86", g_checks, g_failures);
