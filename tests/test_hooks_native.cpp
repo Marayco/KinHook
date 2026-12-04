@@ -546,11 +546,8 @@ int DetourCrowded(int a, int b) {
   return g_crowded_hook.Original<int (*)(int, int)>()(a, b) + 1000;
 }
 
-void TestInlineHookInCrowdedAddressSpace() {
-  const auto target = reinterpret_cast<uintptr_t>(&TargetCrowded);
-  constexpr uintptr_t kFormerRange = 0x70000000ull;
-  const uintptr_t lo = target > kFormerRange + 0x10000 ? target - kFormerRange : 0x10000;
-  const uintptr_t hi = target + kFormerRange;
+// Reserves every free allocation block inside [lo, hi). The caller releases them.
+std::vector<void*> ReserveFreeBlocks(uintptr_t lo, uintptr_t hi) {
   std::vector<void*> reserved;
   reserved.reserve(4096);
   for (uintptr_t at = lo; at < hi;) {
@@ -569,6 +566,15 @@ void TestInlineHookInCrowdedAddressSpace() {
     }
     at = end;
   }
+  return reserved;
+}
+
+void TestInlineHookInCrowdedAddressSpace() {
+  const auto target = reinterpret_cast<uintptr_t>(&TargetCrowded);
+  constexpr uintptr_t kFormerRange = 0x70000000ull;
+  const uintptr_t lo = target > kFormerRange + 0x10000 ? target - kFormerRange : 0x10000;
+  const uintptr_t hi = target + kFormerRange;
+  std::vector<void*> reserved = ReserveFreeBlocks(lo, hi);
   CHECK(!reserved.empty());
 
   hooks::InlineHookConfig cfg;
@@ -589,6 +595,46 @@ void TestInlineHookInCrowdedAddressSpace() {
   CHECK(TargetCrowded(20, 5) == 24);
   for (void* block : reserved) VirtualFree(block, 0, MEM_RELEASE);
 }
+
+// The detour page must be the nearest free block on either side of the target. With
+// one side reserved for 16 MiB, the page has to come from the first free block on the
+// other side, found here by an independent granule-by-granule scan.
+void TestInlineHookTakesNearestFreeBlock() {
+  const auto target = reinterpret_cast<uintptr_t>(&TargetCrowded);
+  constexpr uintptr_t kGran = 0x10000;
+  constexpr uintptr_t kSpan = 16ull << 20;
+  const uintptr_t center = target & ~(kGran - 1);
+  const auto is_free = [](uintptr_t at) {
+    MEMORY_BASIC_INFORMATION mbi{};
+    return VirtualQuery(reinterpret_cast<void*>(at), &mbi, sizeof(mbi)) && mbi.State == MEM_FREE &&
+           mbi.RegionSize >= 4096;
+  };
+
+  for (const bool expect_above : {true, false}) {
+    std::vector<void*> reserved = expect_above ? ReserveFreeBlocks(target - kSpan, target)
+                                               : ReserveFreeBlocks(target, target + kSpan);
+    uintptr_t expected = 0;
+    for (uintptr_t step = kGran; step < kSpan && !expected; step += kGran) {
+      const uintptr_t at = expect_above ? center + step : center - step;
+      if (is_free(at)) expected = at;
+    }
+    CHECK(expected != 0);
+
+    hooks::InlineHookConfig cfg;
+    cfg.name = expect_above ? "TargetNearestAbove" : "TargetNearestBelow";
+    cfg.target = target;
+    cfg.detour = reinterpret_cast<uintptr_t>(&DetourCrowded);
+    const Status st = g_crowded_hook.Install(cfg);
+    CHECK(st.ok());
+    if (st.ok()) {
+      CHECK(g_crowded_hook.trampoline() == expected);
+      CHECK(TargetCrowded(20, 5) == 1024);
+      CHECK(g_crowded_hook.Remove().ok());
+    }
+    for (void* block : reserved) VirtualFree(block, 0, MEM_RELEASE);
+  }
+  CHECK(TargetCrowded(20, 5) == 24);
+}
 #endif
 
 int main() {
@@ -604,6 +650,7 @@ int main() {
   TestFindVTablesBySlot();
 #if defined(_M_X64) || defined(__x86_64__)
   TestInlineHookInCrowdedAddressSpace();
+  TestInlineHookTakesNearestFreeBlock();
 #endif
   std::printf("test_hooks_native (%s): %d checks, %d failures\n",
               kCurrentArch == Architecture::X64 ? "x64" : "x86", g_checks, g_failures);
