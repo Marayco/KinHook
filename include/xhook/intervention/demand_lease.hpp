@@ -20,11 +20,18 @@ namespace xhook::intervention {
 //
 // Callbacks run one at a time and never under the registry lock. An edge made
 // while another thread is in the callback is delivered by that thread once its
-// callback returns, so Acquire/Release can return before their own edge has
-// been delivered, and edges that cancel out meanwhile are not delivered: treat
+// callback returns, and edges that cancel out meanwhile are not delivered: treat
 // `active` as the state to apply, not as a count of edges. The last value
-// delivered matches IsDemanded() once the edges stop. If a callback throws,
-// delivery goes on and the delivering caller rethrows the first exception.
+// delivered matches IsDemanded() once the edges stop.
+//
+// A transition callback must therefore:
+//  - Not throw. If one does, delivery goes on and the delivering caller rethrows
+//    the first exception. That caller may not be the thread whose edge failed,
+//    and a rethrow inside ScopedDemandLease's destructor ends the process.
+//  - Not rely on running on the thread that called Acquire, Release or
+//    ReleaseOwner. Another thread's call can deliver the edge.
+//  - Not rely on having run by the time Acquire, Release or ReleaseOwner
+//    returns. Callers that need the current state read IsDemanded().
 // The registry must outlive every call into it, including the callbacks run.
 class DemandRegistry {
  public:
