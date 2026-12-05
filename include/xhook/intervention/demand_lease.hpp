@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <exception>
 #include <functional>
 #include <mutex>
 #include <string>
@@ -16,6 +17,15 @@ namespace xhook::intervention {
 // (e.g., zone streaming, cursor capture, world timestop, HUD suppression).
 // Releasing one owner never cancels another owner's active demand; state
 // transitions invoke the transition callback only on 0->1 and 1->0 edges.
+//
+// Callbacks run one at a time and never under the registry lock. An edge made
+// while another thread is in the callback is delivered by that thread once its
+// callback returns, so Acquire/Release can return before their own edge has
+// been delivered, and edges that cancel out meanwhile are not delivered: treat
+// `active` as the state to apply, not as a count of edges. The last value
+// delivered matches IsDemanded() once the edges stop. If a callback throws,
+// delivery goes on and the delivering caller rethrows the first exception.
+// The registry must outlive every call into it, including the callbacks run.
 class DemandRegistry {
  public:
   using TransitionFn = std::function<void(bool active)>;
@@ -38,7 +48,6 @@ class DemandRegistry {
                      std::string label = {}) {
     OwnerToken tok{};
     bool edge_on = false;
-    TransitionFn cb;
     {
       std::lock_guard<std::mutex> lock(mutex_);
       tok = {owner_id, ++next_gen_};
@@ -46,16 +55,14 @@ class DemandRegistry {
       entries_.push_back({tok, scope, std::move(label)});
       edge_on = !was_active;
       active_.store(true, std::memory_order_release);
-      if (edge_on) cb = on_transition_;
     }
-    if (edge_on && cb) cb(true);
+    if (edge_on) DeliverTransitions();
     return tok;
   }
 
   bool Release(OwnerToken token) {
     bool removed = false;
     bool edge_off = false;
-    TransitionFn cb;
     {
       std::lock_guard<std::mutex> lock(mutex_);
       for (auto it = entries_.begin(); it != entries_.end(); ++it) {
@@ -68,10 +75,9 @@ class DemandRegistry {
       if (removed && entries_.empty()) {
         active_.store(false, std::memory_order_release);
         edge_off = true;
-        cb = on_transition_;
       }
     }
-    if (edge_off && cb) cb(false);
+    if (edge_off) DeliverTransitions();
     return removed;
   }
 
@@ -79,7 +85,6 @@ class DemandRegistry {
   size_t ReleaseOwner(uint64_t owner_id) {
     size_t removed = 0;
     bool edge_off = false;
-    TransitionFn cb;
     {
       std::lock_guard<std::mutex> lock(mutex_);
       const bool was_active = !entries_.empty();
@@ -94,10 +99,9 @@ class DemandRegistry {
       if (was_active && entries_.empty()) {
         active_.store(false, std::memory_order_release);
         edge_off = true;
-        cb = on_transition_;
       }
     }
-    if (edge_off && cb) cb(false);
+    if (edge_off) DeliverTransitions();
     return removed;
   }
 
@@ -128,12 +132,47 @@ class DemandRegistry {
   }
 
  private:
+  // Hands the callback the current state until the last value delivered is the
+  // current one. Only one thread delivers at a time; any other thread leaves its
+  // edge to that thread, which re-reads the state after every callback.
+  void DeliverTransitions() {
+    std::unique_lock<std::mutex> lock(mutex_);
+    if (delivering_) return;
+    delivering_ = true;
+    struct EndDelivery {
+      std::unique_lock<std::mutex>& lock;
+      bool& delivering;
+      ~EndDelivery() {
+        if (!lock.owns_lock()) lock.lock();
+        delivering = false;
+      }
+    } end_delivery{lock, delivering_};
+    std::exception_ptr failure;
+    for (;;) {
+      const bool now = !entries_.empty();
+      if (now == delivered_) break;
+      TransitionFn cb = on_transition_;  // copy first: a throwing copy delivers nothing
+      delivered_ = now;
+      if (!cb) continue;
+      lock.unlock();
+      try {
+        cb(now);
+      } catch (...) {
+        if (!failure) failure = std::current_exception();
+      }
+      lock.lock();
+    }
+    if (failure) std::rethrow_exception(failure);
+  }
+
   std::string resource_name_;
   mutable std::mutex mutex_;
   uint64_t next_gen_{0};
   std::vector<Entry> entries_;
   TransitionFn on_transition_;
   std::atomic<bool> active_{false};
+  bool delivered_{false};   // last state handed to the callback (guarded by mutex_)
+  bool delivering_{false};  // a thread is running DeliverTransitions (guarded by mutex_)
 };
 
 // Move-only RAII Demand Lease handle.

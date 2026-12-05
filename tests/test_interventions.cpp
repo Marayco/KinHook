@@ -2,7 +2,10 @@
 // SampleBarrier, SafeMemory batch reads, and ProvenanceCache.
 #include <cstdio>
 #include <cstring>
+#include <mutex>
+#include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -48,6 +51,72 @@ void TestDemandLease() {
   }
   // Scoped lease destructor drops last demand -> 1->0 edge fires!
   CHECK(!streaming.IsDemanded() && off_count == 1);
+}
+
+// The last Release is still delivering `false` when another thread's Acquire makes
+// the registry demanded again. A consumer that keeps the last value it was given
+// (a flag, a device mode) must end up with `true`, not the late `false`.
+void TestDemandLeaseEdgeOrderAcrossThreads() {
+  HANDLE in_off = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  HANDLE go_off = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  std::mutex seen_mutex;
+  std::vector<bool> seen;
+  intervention::DemandRegistry reg("edge_order", [&](bool active) {
+    if (!active) {
+      SetEvent(in_off);
+      WaitForSingleObject(go_off, 5000);
+    }
+    std::lock_guard<std::mutex> lock(seen_mutex);
+    seen.push_back(active);
+  });
+
+  const OwnerToken first = reg.Acquire(1, ScopeKind::Session, "first");
+  std::thread releaser([&] { reg.Release(first); });
+  CHECK(WaitForSingleObject(in_off, 5000) == WAIT_OBJECT_0);  // releaser is inside cb(false)
+
+  OwnerToken second{};
+  std::thread acquirer([&] { second = reg.Acquire(2, ScopeKind::Session, "second"); });
+  acquirer.join();
+  CHECK(reg.IsDemanded());
+  SetEvent(go_off);
+  releaser.join();
+
+  {
+    std::lock_guard<std::mutex> lock(seen_mutex);
+    CHECK(seen == std::vector<bool>({true, false, true}));
+    CHECK(!seen.empty() && seen.back() == reg.IsDemanded());
+  }
+
+  // A callback that changes its own registry neither deadlocks nor loses the edge.
+  CHECK(reg.Release(second));
+  intervention::DemandRegistry self_release("self_release");
+  std::vector<bool> own_seen;
+  self_release.SetTransitionCallback([&](bool active) {
+    own_seen.push_back(active);
+    if (active) self_release.ReleaseOwner(3);
+  });
+  self_release.Acquire(3, ScopeKind::Session, "own");
+  CHECK(!self_release.IsDemanded());
+  CHECK(own_seen == std::vector<bool>({true, false}));
+
+  // A callback that throws reaches the caller and does not stop later edges.
+  std::vector<bool> thrown_seen;
+  intervention::DemandRegistry throwing("throwing", [&](bool active) {
+    thrown_seen.push_back(active);
+    if (thrown_seen.size() == 1) throw std::runtime_error("transition callback failed");
+  });
+  bool caught = false;
+  try {
+    throwing.Acquire(4, ScopeKind::Session, "throws");
+  } catch (const std::runtime_error&) {
+    caught = true;
+  }
+  CHECK(caught && throwing.IsDemanded());
+  CHECK(throwing.ReleaseOwner(4) == 1);
+  CHECK(thrown_seen == std::vector<bool>({true, false}));
+
+  CloseHandle(go_off);
+  CloseHandle(in_off);
 }
 
 void TestObservationLease() {
@@ -311,6 +380,7 @@ void TestCursorLease() {
 
 int main() {
   TestDemandLease();
+  TestDemandLeaseEdgeOrderAcrossThreads();
   TestObservationLease();
   TestSampleBarrier();
   TestCallScopeAndSafeQueue();
