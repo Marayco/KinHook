@@ -20,6 +20,9 @@ struct InlineHookConfig {
   ForeignHookPolicy foreign_policy{ForeignHookPolicy::FailClosed};
   std::vector<target::PreimageCheck> preimages;
   bool suspend_threads{true};
+  // On x64, permit a 14-byte absolute jump if no nearby page is available.
+  // The caller must verify that the longer displaced span has no alternate entry points.
+  bool allow_far_patch{false};
 };
 
 // Architecture-neutral inline function-entry detour backed by Zydis
