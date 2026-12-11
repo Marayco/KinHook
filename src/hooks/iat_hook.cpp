@@ -141,10 +141,19 @@ Status IatHook::Remove() {
     return Status::Error(StatusCode::MemoryProtectionFailed,
                          "VirtualProtect failed restoring IAT slot", GetLastError());
   }
-  InterlockedExchangePointer(slot, reinterpret_cast<void*>(previous_slot_value_));
+  // A newer hook may still call through us. A separate read and write could
+  // overwrite it even if the caller verified the receipt just before Remove.
+  void* expected = reinterpret_cast<void*>(receipt_.detour);
+  void* observed = InterlockedCompareExchangePointer(
+      slot, reinterpret_cast<void*>(previous_slot_value_), expected);
   DWORD ignored = 0;
   VirtualProtect(slot, sizeof(void*), old_protect, &ignored);
 
+  if (observed != expected) {
+    receipt_.last_status = Status::Error(StatusCode::ForeignHookDetected,
+                                        "IAT slot changed before removal of " + receipt_.name);
+    return receipt_.last_status;
+  }
   installed_ = false;
   receipt_.active = false;
   receipt_.last_status = Status::Ok("IAT hook removed");

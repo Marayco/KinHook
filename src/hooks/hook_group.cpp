@@ -43,38 +43,44 @@ Status HookGroup::Commit() {
 
   // Phase 1: Validate all group-wide preimages before modifying a single byte.
   if (!preimages_.empty()) {
-    const Status pre = target::VerifyPreimages(preimages_);
-    if (!pre) return pre;
+    Status pre = target::VerifyPreimages(preimages_);
+    if (!pre) {
+      pre.detail = "HookGroup '" + name_ + "' preflight: " + pre.detail;
+      return pre;
+    }
   }
 
-  // Phase 2: Install inline hooks, mid-hooks, and IAT hooks; roll back atomically on any error.
-  for (auto& e : inline_entries_) {
-    const Status st = e.hook->Install(e.config);
-    if (!st) {
-      Rollback();
-      return st;
+  // Report the original code and Win32 error even if cleanup also fails.
+  const auto fail = [this](Status cause) {
+    const Status cleanup = Rollback();
+    cause.detail = "HookGroup '" + name_ + "' " + cause.detail;
+    if (!cleanup) cause.detail += " (cleanup also failed: " + cleanup.detail + ")";
+    return cause;
+  };
+
+  // Phase 2: A failed install may have no receipt. Identify it from the config.
+  const auto install = [](auto& entries, const char* kind) {
+    for (size_t i = 0; i < entries.size(); ++i) {
+      auto& e = entries[i];
+      Status st = e.hook->Install(e.config);
+      if (!st) {
+        const auto& name = e.config.name;
+        const auto label = name.empty() ? "#" + std::to_string(i + 1) : "'" + name + "'";
+        st.detail = std::string("install ") + kind + " " + label + ": " + st.detail;
+        return st;
+      }
     }
-  }
-  for (auto& e : mid_entries_) {
-    const Status st = e.hook->Install(e.config);
-    if (!st) {
-      Rollback();
-      return st;
-    }
-  }
-  for (auto& e : iat_entries_) {
-    const Status st = e.hook->Install(e.config);
-    if (!st) {
-      Rollback();
-      return st;
-    }
-  }
+    return Status::Ok();
+  };
+  if (auto st = install(inline_entries_, "inline"); !st) return fail(std::move(st));
+  if (auto st = install(mid_entries_, "mid"); !st) return fail(std::move(st));
+  if (auto st = install(iat_entries_, "IAT"); !st) return fail(std::move(st));
 
   // Phase 3: Verify every receipt before sealing group commit.
-  const Status verify = VerifyAllIntegrity();
+  Status verify = VerifyAllIntegrity();
   if (!verify) {
-    Rollback();
-    return verify;
+    verify.detail = "verify: " + verify.detail;
+    return fail(std::move(verify));
   }
 
   committed_ = true;
@@ -102,6 +108,7 @@ Status HookGroup::Rollback(uint32_t drain_timeout_ms) {
     }
   }
   committed_ = false;
+  if (!first_err) first_err.detail = "HookGroup '" + name_ + "' rollback: " + first_err.detail;
   return first_err;
 }
 

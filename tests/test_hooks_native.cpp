@@ -89,6 +89,16 @@ void TestInlineHookAndReceiptTamper() {
   const Status chained = g_second_observer.Install(cfg2);
   CHECK(chained.ok());
   CHECK(TargetAdd(3, 4) == 115);
+  // An earlier owner must not silently remove the newer observer.
+  const Status blocked = g_add_hook.Remove();
+  CHECK(blocked.code == StatusCode::ForeignHookDetected);
+  CHECK(g_add_hook.installed() && !g_add_hook.Rundown().IsRetiring());
+  if (blocked.ok()) {
+    // The old implementation just freed the inner trampoline. Do not call it.
+    g_second_observer.Remove();
+    return;
+  }
+  CHECK(TargetAdd(3, 4) == 115);
   CHECK(g_second_observer.Remove().ok());
   CHECK(TargetAdd(3, 4) == 114);
 
@@ -243,6 +253,82 @@ void TestShadowVTableWithPrefix() {
   }
 }
 
+void TestPatchBoundariesAndBranchPrefixes() {
+  auto* page = static_cast<uint8_t*>(
+      VirtualAlloc(nullptr, 8192, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+  CHECK(page != nullptr);
+  if (!page) return;
+  // xor eax,eax; branch-hint prefix + jnz taken; return 1; taken: return 2.
+  // Reading the condition from the prefix changes JNZ to JLE.
+  const uint8_t body[] = {0x31, 0xc0, 0x2e, 0x75, 6, 0xb8, 1, 0, 0, 0, 0xc3,
+                          0xb8, 2, 0, 0, 0, 0xc3};
+  std::memcpy(page, body, sizeof(body));
+  // The first five bytes are executable. The last instruction extends into
+  // another executable page with different protection.
+  auto* split = page + 4096 - 5;
+  const uint8_t spanning[] = {0x90, 0xb8, 1, 0, 0, 0, 0xc3};
+  std::memcpy(split, spanning, sizeof(spanning));
+  FlushInstructionCache(GetCurrentProcess(), page, 8192);
+  DWORD old = 0;
+  CHECK(VirtualProtect(page, 4096, PAGE_EXECUTE_READ, &old));
+  hooks::InlineHook hook;
+  hooks::InlineHookConfig cfg;
+  cfg.name = "BranchPrefix";
+  cfg.target = reinterpret_cast<uintptr_t>(page);
+  cfg.detour = reinterpret_cast<uintptr_t>(&DetourAdd);
+  using Fn = int(__cdecl*)();
+  CHECK(reinterpret_cast<Fn>(page)() == 1);
+  CHECK(hook.Install(cfg).ok());
+  if (hook.installed()) {
+    CHECK(hook.Original<Fn>()() == 1);
+    CHECK(hook.Remove().ok());
+  }
+  cfg.target = reinterpret_cast<uintptr_t>(split);
+  CHECK(hook.Install(cfg).code == StatusCode::MemoryProtectionFailed);
+  CHECK(std::memcmp(split, spanning, sizeof(spanning)) == 0);
+  if (hook.installed()) hook.Remove();
+  MEMORY_BASIC_INFORMATION mbi{};
+  CHECK(VirtualQuery(page + 4096, &mbi, sizeof(mbi)) == sizeof(mbi));
+  CHECK(mbi.Protect == PAGE_EXECUTE_READWRITE);
+  CHECK(VirtualFree(page, 0, MEM_RELEASE));
+}
+
+ULONGLONG WINAPI FirstClock() { return 101; }
+ULONGLONG WINAPI SecondClock() { return 202; }
+
+void TestIatOwnerOrder() {
+  hooks::HookGroup group("ClockGroup");
+  hooks::IatHookConfig cfg;
+  cfg.name = "InitialClock";
+  cfg.import_dll = "kernel32.dll";
+  cfg.import_function = "GetTickCount64";
+  cfg.detour = reinterpret_cast<uintptr_t>(&FirstClock);
+  auto* first = group.AddIat(cfg);
+  const auto committed = group.Commit();
+  CHECK(committed.ok());
+  if (!committed) return;
+  CHECK(GetTickCount64() == 101);
+  hooks::IatHook next;
+  cfg.name = "LaterClock";
+  cfg.detour = reinterpret_cast<uintptr_t>(&SecondClock);
+  cfg.resolve_real_export_on_handoff = true;
+  CHECK(next.Install(cfg).ok());
+  if (!next.installed()) return;
+  CHECK(GetTickCount64() == 202);
+  CHECK(next.original() == first->original());
+  const Status blocked = group.Rollback();
+  CHECK(blocked.code == StatusCode::ForeignHookDetected);
+  CHECK(blocked.detail.find("ClockGroup") != std::string::npos);
+  CHECK(first->installed() && first->Receipt().active);
+  CHECK(first->Receipt().last_status.code == StatusCode::ForeignHookDetected);
+  CHECK(GetTickCount64() == 202);
+  CHECK(next.Remove().ok());
+  CHECK(GetTickCount64() == 101);
+  CHECK(group.Rollback().ok());
+  CHECK(!first->installed() && !first->Receipt().active);
+  CHECK(*reinterpret_cast<const uintptr_t*>(first->slot_address()) == first->original());
+}
+
 void TestHookGroupAtomicRollback() {
   hooks::HookGroup grp("RollbackGroup");
   grp.AddPreimage({"BadPreimage", reinterpret_cast<uintptr_t>(&TargetMul), "DE AD BE EF"});
@@ -255,6 +341,7 @@ void TestHookGroupAtomicRollback() {
   // Preimage fails BEFORE patching anything!
   const Status st = grp.Commit();
   CHECK(st.code == StatusCode::PreimageMismatch);
+  CHECK(st.detail.find("RollbackGroup") != std::string::npos);
   CHECK(!grp.committed());
   CHECK(TargetMul(4, 5) == 21);
 }
@@ -296,6 +383,8 @@ void TestHookGroupRetryAfterPartialFailure() {
 
   const Status failed = grp.Commit();
   CHECK(failed.code == StatusCode::MemoryProtectionFailed);
+  CHECK(failed.detail.find("RetryGroup") != std::string::npos);
+  CHECK(failed.detail.find("RetrySecond") != std::string::npos);
   CHECK(!grp.committed());
   CHECK(!g_retry_first->installed());  // Installed first, then rolled back.
   CHECK(!g_retry_second->installed());
@@ -752,11 +841,13 @@ int main() {
   TestMidHookSehAndHotMultiThreadStress();
   TestDirectInput8InlineMethodHook();
   TestFindVTablesBySlot();
+  TestPatchBoundariesAndBranchPrefixes();
 #if defined(_M_X64) || defined(__x86_64__)
   TestInlineHookInCrowdedAddressSpace();
   TestInlineHookTakesNearestFreeBlock();
   TestHookGroupRetryAfterAllocationFailure();
 #endif
+  TestIatOwnerOrder();
   std::printf("test_hooks_native (%s): %d checks, %d failures\n",
               kCurrentArch == Architecture::X64 ? "x64" : "x86", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;

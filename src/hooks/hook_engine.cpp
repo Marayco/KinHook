@@ -206,6 +206,18 @@ void EmitRel32Jump(std::vector<uint8_t>& out, uintptr_t dst_ip, uintptr_t target
   std::memcpy(out.data() + pos, &r32, 4);
 }
 
+// VirtualProtect returns the old protection of the first page only. Restoring
+// that value over a mixed span would silently change the following page.
+bool CanPatchSpan(uintptr_t address, size_t size) {
+  MEMORY_BASIC_INFORMATION mbi{};
+  if (!memory::IsExecutableAddress(address, size) ||
+      VirtualQuery(reinterpret_cast<void*>(address), &mbi, sizeof(mbi)) != sizeof(mbi)) {
+    return false;
+  }
+  const auto offset = address - reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+  return offset < mbi.RegionSize && size <= mbi.RegionSize - offset;
+}
+
 struct RelocationPlan {
   size_t stolen_bytes{0};
   std::vector<uint8_t> original_bytes;
@@ -258,6 +270,10 @@ Status BuildRelocatedTrampoline(uintptr_t target, uintptr_t trampoline_base,
     items.push_back(item);
   }
 
+  if (!CanPatchSpan(target, offset)) {
+    return Status::Error(StatusCode::MemoryProtectionFailed,
+                         "Displaced instructions must fit in one executable memory region");
+  }
   plan->stolen_bytes = offset;
   plan->original_bytes.assign(src_buf, src_buf + offset);
 
@@ -372,7 +388,17 @@ Status BuildRelocatedTrampoline(uintptr_t target, uintptr_t trampoline_base,
         return Status::Error(StatusCode::UnsupportedRelocation,
                              "Failed to compute Jcc destination");
       }
-      const uint8_t cc = (raw[0] == 0x0F) ? (raw[1] & 0x0F) : (raw[0] & 0x0F);
+      // raw[0] can be a branch hint or another legacy prefix.
+      const auto opcode = item.instr.opcode;
+      const bool short_jcc = item.instr.opcode_map == ZYDIS_OPCODE_MAP_DEFAULT &&
+                             (opcode & 0xF0) == 0x70;
+      const bool near_jcc = item.instr.opcode_map == ZYDIS_OPCODE_MAP_0F &&
+                            (opcode & 0xF0) == 0x80;
+      if (!short_jcc && !near_jcc) {
+        return Status::Error(StatusCode::UnsupportedRelocation,
+                             "Unsupported conditional branch encoding");
+      }
+      const uint8_t cc = opcode & 0x0F;
       const int64_t new_rel =
           static_cast<int64_t>(abs_dest) - static_cast<int64_t>(dst_ip + 6);
       if (FitsInt32(new_rel)) {
@@ -616,11 +642,12 @@ Status InlineHook::Install(const InlineHookConfig& config) {
 Status InlineHook::Remove(uint32_t drain_timeout_ms) {
   if (!impl_ || !impl_->installed) return Status::Ok();
 
-  // 1. Close callback admission immediately.
-  impl_->rundown.BeginRetire();
-
-  // 2. Restore original target bytes before waiting for callbacks to drain.
   auto& r = impl_->receipt;
+  if (!CanPatchSpan(r.target, r.original_bytes.size())) {
+    r.last_status = Status::Error(StatusCode::MemoryProtectionFailed,
+                                  "Cannot safely restore target protection for " + r.name);
+    return r.last_status;
+  }
   DWORD old_protect = 0;
   if (!VirtualProtect(reinterpret_cast<void*>(r.target), r.original_bytes.size(),
                       PAGE_EXECUTE_READWRITE, &old_protect)) {
@@ -631,15 +658,27 @@ Status InlineHook::Remove(uint32_t drain_timeout_ms) {
   std::vector<SuspendedThread> suspended;
   if (impl_->suspend_threads) suspended = SuspendOtherThreads();
 
-  std::memcpy(reinterpret_cast<void*>(r.target), r.original_bytes.data(), r.original_bytes.size());
-  FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<void*>(r.target),
-                        r.original_bytes.size());
+  // A newer detour may still forward to us. Compare under the same suspension
+  // as the write, without allocating or closing admission on a conflict.
+  const bool owned = std::memcmp(reinterpret_cast<const void*>(r.target),
+                                 r.patched_bytes.data(), r.patched_bytes.size()) == 0;
+  if (owned) {
+    impl_->rundown.BeginRetire();
+    std::memcpy(reinterpret_cast<void*>(r.target), r.original_bytes.data(), r.original_bytes.size());
+    FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<void*>(r.target),
+                          r.original_bytes.size());
+  }
 
   if (impl_->suspend_threads) ResumeAndCloseThreads(suspended);
 
   DWORD ignored = 0;
   VirtualProtect(reinterpret_cast<void*>(r.target), r.original_bytes.size(), old_protect, &ignored);
 
+  if (!owned) {
+    r.last_status = Status::Error(StatusCode::ForeignHookDetected,
+                                  "Target bytes changed before removal of " + r.name);
+    return r.last_status;
+  }
   r.active = false;
   impl_->installed = false;
 
