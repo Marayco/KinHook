@@ -50,6 +50,8 @@ struct MidHookConfig {
   ForeignHookPolicy foreign_policy{ForeignHookPolicy::FailClosed};
   std::vector<target::PreimageCheck> preimages;
   bool suspend_threads{true};
+  // Permit the longer x64 patch when a rel32 trampoline cannot be allocated.
+  bool allow_far_patch{false};
 };
 
 // First-class x86/x64 mid-function register-preserving hook.

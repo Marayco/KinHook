@@ -660,6 +660,87 @@ void TestInlineHookInCrowdedAddressSpace() {
   for (void* block : reserved) VirtualFree(block, 0, MEM_RELEASE);
 }
 
+// Reserve address space, not physical memory. Only the two pages in the middle
+// are committed. No allocation within rel32 reach of the test function can succeed.
+void TestAbsolutePatchFallback() {
+  constexpr size_t half = 0x80010000ull;
+  auto* region = static_cast<uint8_t*>(VirtualAlloc(nullptr, half * 2, MEM_RESERVE, PAGE_NOACCESS));
+  CHECK(region != nullptr);
+  if (!region) return;
+  auto* code = static_cast<uint8_t*>(VirtualAlloc(region + half, 8192, MEM_COMMIT, PAGE_READWRITE));
+  CHECK(code != nullptr);
+  if (!code) {
+    VirtualFree(region, 0, MEM_RELEASE);
+    return;
+  }
+  // (a + b + 9) * 2 + 1. The multiply straddles byte 14. The increment
+  // after it has to run exactly once when the trampoline resumes the function.
+  const uint8_t body[] = {0x89, 0xc8, 0x01, 0xd0, 0x05, 9, 0, 0, 0,
+                          0x69, 0xc0, 2, 0, 0, 0, 0xff, 0xc0, 0xc3};
+  const uint8_t short_body[] = {0xb8, 1, 0, 0, 0, 0xc3};
+  const uint8_t rip_load[] = {0x8b, 0x05, 0xfa, 0xff, 0xff, 0xff};
+  std::memcpy(code, body, sizeof(body));
+  std::memcpy(code + 64, short_body, sizeof(short_body));
+  std::memcpy(code + 128, rip_load, sizeof(rip_load));
+  std::memcpy(code + 4096 - 14, body, sizeof(body));
+  DWORD old = 0;
+  const BOOL executable = VirtualProtect(code, 4096, PAGE_EXECUTE_READ, &old);
+  CHECK(executable);
+  if (!executable) {
+    VirtualFree(region, 0, MEM_RELEASE);
+    return;
+  }
+  FlushInstructionCache(GetCurrentProcess(), code, 4096);
+  auto fn = reinterpret_cast<int (*)(int, int)>(code);
+  hooks::InlineHookConfig cfg;
+  cfg.name = "AbsoluteFallback";
+  cfg.target = reinterpret_cast<uintptr_t>(code);
+  cfg.detour = reinterpret_cast<uintptr_t>(&DetourCrowded);
+  CHECK(g_crowded_hook.Install(cfg).code == StatusCode::AllocationFailed);
+  CHECK(std::memcmp(code, body, sizeof(body)) == 0);
+  cfg.allow_far_patch = true;
+  const Status installed = g_crowded_hook.Install(cfg);
+  CHECK(installed.ok());
+  if (installed.ok()) {
+    const auto& receipt = g_crowded_hook.Receipt();
+    CHECK(receipt.stolen_bytes == 15 && receipt.relay == 0);
+    CHECK(g_crowded_hook.VerifyIntegrity().ok());
+    CHECK(fn(20, 5) == 1069);
+    CHECK(g_crowded_hook.Remove().ok());
+    CHECK(g_crowded_hook.trampoline() == 0);
+    CHECK(std::memcmp(code, body, sizeof(body)) == 0);
+    CHECK(fn(20, 5) == 69);
+  }
+
+  hooks::MidHook mid;
+  hooks::MidHookConfig mc;
+  mc.target = cfg.target;
+  mc.callback = [](hooks::MidHookContext& ctx, void*) { ++ctx.rcx; };
+  CHECK(mid.Install(mc).code == StatusCode::AllocationFailed);
+  mc.allow_far_patch = true;
+  const Status hooked = mid.Install(mc);
+  CHECK(hooked.ok());
+  if (hooked.ok()) {
+    CHECK(fn(20, 5) == 71);
+    CHECK(mid.VerifyIntegrity().ok());
+    CHECK(mid.Remove().ok());
+    CHECK(std::memcmp(code, body, sizeof(body)) == 0);
+  }
+
+  // A wider patch cannot displace a following function, an unreachable
+  // RIP-relative operand, or part of an instruction on a non-executable page.
+  cfg.target = reinterpret_cast<uintptr_t>(code + 64);
+  CHECK(g_crowded_hook.Install(cfg).code == StatusCode::UnsupportedRelocation);
+  CHECK(std::memcmp(code + 64, short_body, sizeof(short_body)) == 0);
+  cfg.target = reinterpret_cast<uintptr_t>(code + 128);
+  CHECK(g_crowded_hook.Install(cfg).code == StatusCode::UnsupportedRelocation);
+  CHECK(std::memcmp(code + 128, rip_load, sizeof(rip_load)) == 0);
+  cfg.target = reinterpret_cast<uintptr_t>(code + 4096 - 14);
+  CHECK(g_crowded_hook.Install(cfg).code == StatusCode::MemoryProtectionFailed);
+  CHECK(std::memcmp(code + 4096 - 14, body, sizeof(body)) == 0);
+  CHECK(VirtualFree(region, 0, MEM_RELEASE));
+}
+
 // The detour page must be the nearest free block on either side of the target. With
 // one side reserved for 16 MiB, the page has to come from the first free block on the
 // other side, found here by an independent granule-by-granule scan.
@@ -686,12 +767,14 @@ void TestInlineHookTakesNearestFreeBlock() {
 
     hooks::InlineHookConfig cfg;
     cfg.name = expect_above ? "TargetNearestAbove" : "TargetNearestBelow";
+    cfg.allow_far_patch = true;  // The short patch still wins when available.
     cfg.target = target;
     cfg.detour = reinterpret_cast<uintptr_t>(&DetourCrowded);
     const Status st = g_crowded_hook.Install(cfg);
     CHECK(st.ok());
     if (st.ok()) {
       CHECK(g_crowded_hook.trampoline() == expected);
+      CHECK(g_crowded_hook.Receipt().patched_bytes.front() == 0xe9);
       CHECK(TargetCrowded(20, 5) == 1024);
       CHECK(g_crowded_hook.Remove().ok());
     }
@@ -755,6 +838,7 @@ int main() {
 #if defined(_M_X64) || defined(__x86_64__)
   TestInlineHookInCrowdedAddressSpace();
   TestInlineHookTakesNearestFreeBlock();
+  TestAbsolutePatchFallback();
   TestHookGroupRetryAfterAllocationFailure();
 #endif
   std::printf("test_hooks_native (%s): %d checks, %d failures\n",
