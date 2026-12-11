@@ -295,6 +295,9 @@ void TestPatchBoundariesAndBranchPrefixes() {
 
 ULONGLONG WINAPI FirstClock() { return 101; }
 ULONGLONG WINAPI SecondClock() { return 202; }
+// Optimized x86 builds can cache the import in a register across several
+// calls. Start a fresh call site so each observation reads the current slot.
+__declspec(noinline) ULONGLONG ReadImportedClock() { return GetTickCount64(); }
 
 void TestIatOwnerOrder() {
   hooks::HookGroup group("ClockGroup");
@@ -307,23 +310,23 @@ void TestIatOwnerOrder() {
   const auto committed = group.Commit();
   CHECK(committed.ok());
   if (!committed) return;
-  CHECK(GetTickCount64() == 101);
+  CHECK(ReadImportedClock() == 101);
   hooks::IatHook next;
   cfg.name = "LaterClock";
   cfg.detour = reinterpret_cast<uintptr_t>(&SecondClock);
   cfg.resolve_real_export_on_handoff = true;
   CHECK(next.Install(cfg).ok());
   if (!next.installed()) return;
-  CHECK(GetTickCount64() == 202);
+  CHECK(ReadImportedClock() == 202);
   CHECK(next.original() == first->original());
   const Status blocked = group.Rollback();
   CHECK(blocked.code == StatusCode::ForeignHookDetected);
   CHECK(blocked.detail.find("ClockGroup") != std::string::npos);
   CHECK(first->installed() && first->Receipt().active);
   CHECK(first->Receipt().last_status.code == StatusCode::ForeignHookDetected);
-  CHECK(GetTickCount64() == 202);
+  CHECK(ReadImportedClock() == 202);
   CHECK(next.Remove().ok());
-  CHECK(GetTickCount64() == 101);
+  CHECK(ReadImportedClock() == 101);
   CHECK(group.Rollback().ok());
   CHECK(!first->installed() && !first->Receipt().active);
   CHECK(*reinterpret_cast<const uintptr_t*>(first->slot_address()) == first->original());
