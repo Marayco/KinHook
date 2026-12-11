@@ -16,8 +16,8 @@ namespace xhook::hooks {
 // Transactional verified hook group:
 // 1. Evaluates every preimage invariant across the group before patching.
 // 2. Installs all inline, mid-function, and IAT hooks in order.
-// 3. Verifies every emitted receipt; on any failure, rolls back every hook
-//    already installed in reverse order and returns structured diagnostics.
+// 3. Verifies every emitted receipt. On failure, attempts rollback in reverse
+//    order and includes any cleanup failure in the original status detail.
 class HookGroup {
  public:
   explicit HookGroup(std::string group_name = {}) : name_(std::move(group_name)) {}
@@ -32,6 +32,8 @@ class HookGroup {
   IatHook* AddIat(const IatHookConfig& config);
 
   Status Commit();
+  // If removal conflicts, keep the group alive and retry Rollback after the
+  // newer owner detaches. committed() alone does not prove every hook is gone.
   Status Rollback(uint32_t drain_timeout_ms = 5000);
 
   bool committed() const noexcept { return committed_; }

@@ -390,6 +390,7 @@ Status MidHook::Install(const MidHookConfig& config) {
   ic.foreign_policy = config.foreign_policy;
   ic.preimages = config.preimages;
   ic.suspend_threads = config.suspend_threads;
+  ic.allow_far_patch = config.allow_far_patch;
 
   // Pause admission while we populate trampoline_addr right after Install,
   // or better: pass rundown disabled? No—InlineHook patches target and returns

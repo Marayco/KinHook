@@ -20,6 +20,9 @@ struct InlineHookConfig {
   ForeignHookPolicy foreign_policy{ForeignHookPolicy::FailClosed};
   std::vector<target::PreimageCheck> preimages;
   bool suspend_threads{true};
+  // On x64, permit a 14-byte absolute jump if no nearby page is available.
+  // The caller must verify that the longer displaced span has no alternate entry points.
+  bool allow_far_patch{false};
 };
 
 // Architecture-neutral inline function-entry detour backed by Zydis
@@ -42,6 +45,8 @@ class InlineHook {
 
   // Restores original target bytes, flushes instruction cache, optionally
   // retires/drains attached rundown, and releases trampoline storage.
+  // If a later writer changed the patch, ForeignHookDetected leaves this
+  // hook active. Keep it alive and retry after the later owner detaches.
   Status Remove(uint32_t drain_timeout_ms = 5000);
 
   bool installed() const noexcept;

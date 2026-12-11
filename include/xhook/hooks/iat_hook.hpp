@@ -35,6 +35,8 @@ class IatHook {
   IatHook& operator=(IatHook&& other) noexcept;
 
   Status Install(const IatHookConfig& config);
+  // Restores the previous slot only while it still points to this detour.
+  // On ForeignHookDetected, keep this owner alive and retry in reverse order.
   Status Remove();
 
   bool installed() const noexcept { return installed_; }

@@ -20,6 +20,7 @@ namespace xhook::hooks {
 namespace {
 
 constexpr size_t kPatchSize = 5;  // E9 rel32 on both x86 and near-relay x64.
+constexpr size_t kFarPatchSize = 14;  // FF 25 [rip+0] followed by the x64 destination.
 
 bool FitsInt32(int64_t delta) noexcept {
   return delta >= (std::numeric_limits<int32_t>::min)() &&
@@ -267,6 +268,18 @@ Status BuildRelocatedTrampoline(uintptr_t target, uintptr_t trampoline_base,
                                HexAddress(target + offset));
     }
     offset += item.instr.length;
+    if (min_bytes == kFarPatchSize && offset < min_bytes) {
+      if (item.instr.meta.category == ZYDIS_CATEGORY_RET) {
+        return Status::Error(StatusCode::UnsupportedRelocation,
+                             "Absolute patch would extend past a return");
+      }
+      // A thread already inside the callee can return into the new jump's
+      // address literal. Repairing its current instruction pointer cannot help.
+      if (item.instr.meta.category == ZYDIS_CATEGORY_CALL) {
+        return Status::Error(StatusCode::UnsupportedRelocation,
+                             "Call would return inside the absolute patch");
+      }
+    }
     items.push_back(item);
   }
 
@@ -539,6 +552,13 @@ Status InlineHook::Install(const InlineHookConfig& config) {
 
   constexpr size_t kPageAlloc = 4096;
   void* page = AllocExecutableNear(config.target, kPageAlloc);
+  bool far_patch = false;
+#if defined(_M_X64) || defined(__x86_64__)
+  if (!page && config.allow_far_patch) {
+    page = VirtualAlloc(nullptr, kPageAlloc, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    far_patch = page != nullptr;
+  }
+#endif
   if (!page) {
     return Status::Error(StatusCode::AllocationFailed,
                          "Failed to allocate executable trampoline near " +
@@ -548,7 +568,8 @@ Status InlineHook::Install(const InlineHookConfig& config) {
 
   const auto tramp_base = reinterpret_cast<uintptr_t>(page);
   RelocationPlan plan;
-  const Status reloc = BuildRelocatedTrampoline(config.target, tramp_base, kPatchSize, &plan);
+  const size_t patch_size = far_patch ? kFarPatchSize : kPatchSize;
+  const Status reloc = BuildRelocatedTrampoline(config.target, tramp_base, patch_size, &plan);
   if (!reloc) {
     VirtualFree(page, 0, MEM_RELEASE);
     return reloc;
@@ -556,12 +577,12 @@ Status InlineHook::Install(const InlineHookConfig& config) {
 
   std::memcpy(page, plan.trampoline_code.data(), plan.trampoline_code.size());
 
-  // Determine jump destination for the 5-byte patch at target.
+  // Only the short patch may need a relay.
   uintptr_t patch_dest = config.detour;
   uintptr_t relay_addr = 0;
   const int64_t direct_rel =
       static_cast<int64_t>(config.detour) - static_cast<int64_t>(config.target + 5);
-  if (!FitsInt32(direct_rel)) {
+  if (!far_patch && !FitsInt32(direct_rel)) {
 #if defined(_M_X64) || defined(__x86_64__)
     const size_t relay_off = (plan.trampoline_code.size() + 15) & ~size_t(15);
     std::vector<uint8_t> relay_bytes;
@@ -575,9 +596,12 @@ Status InlineHook::Install(const InlineHookConfig& config) {
 #endif
   }
 
-  // Build patched target bytes (E9 rel32 + NOP pad to stolen_bytes).
   std::vector<uint8_t> patched;
-  EmitRel32Jump(patched, config.target, patch_dest);
+  if (far_patch) {
+    EmitAbsJump64(patched, patch_dest);
+  } else {
+    EmitRel32Jump(patched, config.target, patch_dest);
+  }
   while (patched.size() < plan.stolen_bytes) patched.push_back(0x90);
 
   HookReceipt receipt;
@@ -682,7 +706,7 @@ Status InlineHook::Remove(uint32_t drain_timeout_ms) {
   r.active = false;
   impl_->installed = false;
 
-  // 3. Drain in-flight callbacks before freeing trampoline memory!
+  // Drain in-flight callbacks before freeing trampoline memory.
   const bool drained = impl_->rundown.WaitUntilDrained(drain_timeout_ms);
   if (!drained) {
     // Keep trampoline allocated to prevent UAF if a callback is still stuck!
@@ -692,7 +716,7 @@ Status InlineHook::Remove(uint32_t drain_timeout_ms) {
     return r.last_status;
   }
 
-  // 4. Verify zero threads still have their IP inside the trampoline/relay page.
+  // Verify no thread still has its IP inside the trampoline/relay page.
   if (impl_->alloc_page) {
     const auto start = reinterpret_cast<uintptr_t>(impl_->alloc_page);
     const auto end = start + impl_->alloc_size;
