@@ -5,9 +5,9 @@
 #include <string>
 #include <vector>
 
-#include "xhook/core/types.hpp"
+#include "kinhook/core/types.hpp"
 
-namespace xhook::target {
+namespace kinhook::target {
 
 struct SectionRange {
   size_t rva_start{0};
@@ -87,4 +87,4 @@ Status VerifyPreimages(const std::vector<PreimageCheck>& checks);
 bool IsSectionPopulated(const ModuleInfo& mod, const char* section_name,
                         size_t probe_offset = 0, size_t probe_bytes = 64);
 
-}  // namespace xhook::target
+}  // namespace kinhook::target

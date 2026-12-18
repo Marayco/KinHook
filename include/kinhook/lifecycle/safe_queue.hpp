@@ -6,7 +6,7 @@
 #include <cstdint>
 #include <mutex>
 
-namespace xhook::lifecycle {
+namespace kinhook::lifecycle {
 
 // Bounded MPSC command queue for marshaling work from UI/render/worker threads
 // onto a thread-affine engine safe-point hook (e.g., Lua VM main thread,
@@ -102,4 +102,4 @@ class SafePointQueue {
   std::atomic<uint64_t> wrong_thread_rejects_{0};
 };
 
-}  // namespace xhook::lifecycle
+}  // namespace kinhook::lifecycle

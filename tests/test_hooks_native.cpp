@@ -16,9 +16,9 @@
 #include <windows.h>
 #include <unknwn.h>
 
-#include "xhook/xhook.hpp"
+#include "kinhook/kinhook.hpp"
 
-using namespace xhook;
+using namespace kinhook;
 
 namespace {
 

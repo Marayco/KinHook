@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.24)
-project(xhook LANGUAGES C CXX)
+project(kinhook LANGUAGES C CXX)
 
-add_library(xhook STATIC
+add_library(kinhook STATIC
     src/core/memory.cpp
     src/core/provenance.cpp
     src/core/target.cpp
@@ -15,9 +15,9 @@ add_library(xhook STATIC
     src/intervention/input_lease.cpp
     src/lifecycle/rundown.cpp
     third_party/zydis/amalgamated-dist/Zydis.c)
-add_library(xhook::xhook ALIAS xhook)
-target_compile_features(xhook PUBLIC cxx_std_17)
-target_include_directories(xhook PUBLIC include PRIVATE third_party/zydis/amalgamated-dist)
-target_compile_definitions(xhook PRIVATE ZYDIS_STATIC_BUILD ZYCORE_STATIC_BUILD)
-target_link_libraries(xhook PRIVATE psapi user32)
-set_property(TARGET xhook PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+add_library(kinhook::kinhook ALIAS kinhook)
+target_compile_features(kinhook PUBLIC cxx_std_17)
+target_include_directories(kinhook PUBLIC include PRIVATE third_party/zydis/amalgamated-dist)
+target_compile_definitions(kinhook PRIVATE ZYDIS_STATIC_BUILD ZYCORE_STATIC_BUILD)
+target_link_libraries(kinhook PRIVATE psapi user32)
+set_property(TARGET kinhook PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")

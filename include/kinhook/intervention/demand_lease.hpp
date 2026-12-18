@@ -8,9 +8,9 @@
 #include <string>
 #include <vector>
 
-#include "xhook/core/types.hpp"
+#include "kinhook/core/types.hpp"
 
-namespace xhook::intervention {
+namespace kinhook::intervention {
 
 // SCIC Demand Lease: OR-aggregated shared resource/mode requests.
 // Multiple independent owners/subsystems can demand the same resource
@@ -225,4 +225,4 @@ class ScopedDemandLease {
   OwnerToken token_{};
 };
 
-}  // namespace xhook::intervention
+}  // namespace kinhook::intervention

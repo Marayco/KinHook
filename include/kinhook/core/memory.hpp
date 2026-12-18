@@ -4,7 +4,7 @@
 #include <cstdint>
 #include <type_traits>
 
-namespace xhook::memory {
+namespace kinhook::memory {
 
 struct ReadSpan {
   uintptr_t address{0};
@@ -54,4 +54,4 @@ inline bool ReadVerified(uintptr_t address, T* out, Pred&& predicate) noexcept {
   return true;
 }
 
-}  // namespace xhook::memory
+}  // namespace kinhook::memory

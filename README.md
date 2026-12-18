@@ -1,46 +1,108 @@
-# XHook
+# KinHook
 
-A layered Windows x86/x64 native hooking and scoped runtime-intervention framework (C++17 public boundary, Zydis v4.1.0 instruction decoding).
+![License: not declared](https://img.shields.io/badge/license-not_declared-lightgrey.svg) ![Platform: Windows x86 | x64](https://img.shields.io/badge/platform-Windows_x86_%7C_x64-blue.svg) ![C++17](https://img.shields.io/badge/C%2B%2B-17-00599C.svg)
 
-> See [Founding Charter](Docs/XHook_Project_Overview_and_Founding_Charter.pdf), [Research Paper](Docs/XHook_Research_Paper_Scoped_Runtime_Interventions.pdf), [Phase 0 Handoff Lease Experiment Design](Docs/Handoff_Lease_Experiment_Design.md), and [Live ACS Validation Report](Docs/Live_Validation_ACS_Syndicate.md).
+A C++17 hooking library for Windows x86 and x64 that installs hooks safely next to other tools and takes them out cleanly.
 
-## Architecture
+It is built for tools that run inside a live game or app, including engine tooling and runtime analysis. Each hook checks the bytes before it patches them, refuses to overwrite another tool's hook, and waits for every caller to leave before it removes itself.
 
-- **`include/xhook/core/`**: PE module fingerprinting, AOB/ASCII scanning, `.rdata` vtable slot lookup (`FindVTablesBySlot`), RIP/rel32 operand resolution, multi-site preimage verification, runtime-unpacked section readiness (`IsSectionPopulated`), SEH-isolated leaf memory I/O with `QueryWorkingSetEx` batched page preflight, allocation-free `_ReturnAddress()` module provenance, and foreign-hook inspection (including `intra_module` thunk classification).
-- **`include/xhook/hooks/`**: Zydis-backed x86/x64 inline detours (including x64 `48 FF 25` indirect thunk relocation and thread-IP quiesce before page reclamation), register-preserving mid-function hooks (GPR + XMM + FLAGS + dynamic x64 `RtlAddFunctionTable` `UWOP_SET_FPREG` unwind metadata), COM-safe shadow vtable hooks (preserving negative-offset prefixes like `vtable[-1]`, `Release()` reentrancy safety, and `AbandonInstance()` post-destruction safety), loader-lock-safe IAT hooks, atomic verified `HookGroup` transactions, and tamper-evident JSON-serializable `HookReceipt`s.
-- **`include/xhook/lifecycle/`**: Lock-free striped `CallbackRundown` quiescence, bounded `CallScopeStack`, `ReentrancyGuard`, `SafePointQueue`, and explicit `ProcessPinRegistry`.
-- **`include/xhook/intervention/`**: Cooperative intervention contracts — `HandoffCoordinator` (deterministic arbitration, compare-and-reconcile, restoration-fault latching, safe async release completion), `DemandRegistry` (OR-aggregated shared demands), `InputIsolationController` / `ScopedInputIsolationLease` (zero-game-`.text` multi-owner OS input suppression across RawInput, Win32 key state, and XInput with release-safe filtering and `ScopedBypass`), `CursorLeaseController` / `ScopedCursorLease` (zero-game-`.text` multi-owner `user32` cursor visibility & confinement lease with owning-thread `ShowCursor` synchronization and `WM_SETCURSOR` arbitration), `ObservationChannel` (rate-bounded tracing & caller-RVA histograms), and `SampleBarrier` (multi-hook epoch consensus).
+## Quick start
 
-### x64 targets with no nearby allocation
+Add it to a CMake 3.24+ project and link the static library. Use the static MSVC runtime (`/MT`, or `/MTd` for Debug) in your target.
 
-`InlineHookConfig` and `MidHookConfig` default to a five-byte relative jump. If the near-page search fails, installation returns `AllocationFailed`. Setting `allow_far_patch` to `true` permits a 14-byte absolute jump in that case only. The flag has no effect on x86.
+```cmake
+add_subdirectory(path/to/KinHook kinhook-build)
+target_link_libraries(my_tool PRIVATE kinhook::kinhook)
+set_property(TARGET my_tool PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+```
 
-Enable this only after checking that the full span of displaced instructions belongs to the target and has no other entry points. The span can exceed 14 bytes. Cover it with a preimage check. The absolute patch rejects early returns, calls whose return address would land inside the patch, and RIP-relative references out of reach of the trampoline. Both patch sizes require the entire decoded span to fit in a single executable memory region so each page keeps its protection. Rebuild consumers with the matching headers and static library.
+Then hook a function:
 
-### Removing hooks shared with other tools
+```cpp
+#include "kinhook/kinhook.hpp"
+using namespace kinhook;
 
-Remove hooks in reverse installation order. If another tool has replaced the target bytes or import slot, `Remove()` returns `ForeignHookDetected` and leaves the hook active. Keep the hook object, callbacks and module alive until the later owner detaches, then retry removal. Check the result explicitly before destruction or unload. Import slots use an atomic compare-and-exchange. Inline and mid-function hooks compare bytes under the configured thread suspension policy. Serialize changes to the same target even when suspension is enabled.
+int TargetAdd(int a, int b);  // the function you want to hook
 
-`HookGroup::Commit()` identifies the group, hook kind and configured name on install failure. Unnamed hooks use a one-based position within their kind. If rollback also fails, the detail includes the cleanup error and the original error code is preserved. Check `Rollback()` before releasing the group because a failed rollback can leave hooks installed.
+hooks::InlineHook g_hook;
 
-## Build & Verify (Windows x64 and x86)
+int DetourAdd(int a, int b) {
+  auto original = g_hook.Original<decltype(&TargetAdd)>();
+  auto guard = g_hook.Rundown().TryEnter();  // lets Remove() wait for callers in here
+  if (!guard) return original(a, b);
+  return original(a, b) + 100;
+}
 
-Requires Visual Studio 2022/2026 C++ Desktop Build Tools (`cl.exe`, `lib.exe`) and Windows PowerShell 5.1+.
+bool InstallAddHook() {
+  hooks::InlineHookConfig cfg;
+  cfg.name = "TargetAdd";
+  cfg.target = reinterpret_cast<uintptr_t>(&TargetAdd);
+  cfg.detour = reinterpret_cast<uintptr_t>(&DetourAdd);
+  cfg.owner = {1, 1};
+  return g_hook.Install(cfg).ok();  // fails if another tool already hooked TargetAdd
+}
+
+// Later: g_hook.Remove() puts the original bytes back.
+```
+
+Not using CMake? Run the build below, add `include/` to your include path, and link `build/x64-Release/kinhook.lib` (or `x86-Release`) with `psapi.lib` and `user32.lib`.
+
+## Features
+
+**Hooks**
+- Inline detours, decoded with Zydis, including relocated RIP-relative instructions and x64 `jmp [rip]` thunks.
+- Mid-function hooks that keep every register (general, XMM and flags), with x64 unwind data so exceptions still work.
+- Shadow vtable hooks for COM objects, safe through `Release()` and object destruction, with `vtable[-1]` style prefixes kept.
+- Import table (IAT) hooks that are safe under the loader lock.
+- `HookGroup` installs several hooks as one all-or-nothing step and rolls back on failure.
+- `HookReceipt` gives a tamper-evident JSON record of what each hook changed.
+
+**Finding targets**
+- Module fingerprinting, byte-pattern and string scanning, and vtable lookup by slot.
+- RIP-relative and rel32 operand resolution, and byte checks at several sites before patching.
+- Waits for packed sections to unpack, reads memory without crashing on bad pages, and tells which module a call came from.
+- Spots hooks other tools have installed and names their owner.
+
+**Sharing with other tools**
+- Handoff leases: owners that want the same state, such as a game camera, take turns by clear rules, and engine updates made in between are kept.
+- Demand leases: several tools can ask for the same thing, and it stays on while any of them needs it.
+- Input and cursor leases block game input or show and free the cursor without patching any game code, across RawInput, key state and XInput.
+- Observation channels for rate-limited tracing, and sample barriers that line up several hooks on the same frame.
+
+**Safe removal**
+- Callback rundown waits until no thread is inside a detour before a hook is removed or its memory is freed.
+- Reentrancy guards, call scopes, safe-point queues and process pins.
+
+## Build and test
+
+Needs Visual Studio 2022 or 2026 with the C++ desktop tools, and Windows PowerShell 5.1 or later.
 
 ```powershell
-# Build xhook.lib and run all synthetic & native tests on BOTH x64 and x86:
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build.ps1 -Arch both -Config Release
 ```
 
-### Verification Suites (Synthetic & Local Native Harness)
+This builds `kinhook.lib` for x64 and x86 and runs the three test programs on each.
 
-CMake 3.24+ consumers can build the static library from source with
-`add_subdirectory(path/to/xHook xhook-build)` and link `xhook::xhook`.
-Use the static MSVC runtime (/MT or /MTd) in the consuming target.
+<details>
+<summary>What the tests cover</summary>
 
-- `test_handoff_lease.exe` (42 checks on x64 & x86): competing-owner arbitration, all 6 engine-write preservation schedules + both negative controls, safe release completion ordering, in-callback release, stale-generation isolation, and restoration-fault latching.
-- `test_hooks_native.exe` (192 checks on x64, 115 checks on x86): chained inline and IAT removal in both owner orders, prefixed conditional branches, mixed page protection rejection, named group failures, live inline detour + RIP-relative relocation + x64 `48 FF 25` indirect thunk, an x64 detour installed with every free block in the nearest 0x70000000 bytes reserved, x64 detour pages taken from the nearest free block on either side of the target, opt-in x64 absolute patches in an exhausted rel32 window (inline and mid-function, rejection and restoration), foreign-hook fail-closed detection, mid-function XMM/register preservation + hot attach/remove stress, shadow vtable with `vtable[-1]` prefix preservation + `AbandonInstance()`, `FindVTablesBySlot`, live `dinput8` native-vtable `InlineHook`, atomic `HookGroup` preimage rollback, `HookGroup` commit retried after a partial failure and (x64) after a failed detour-page allocation, and 8-worker `CallbackRundown` quiescence.
-- `test_interventions.exe` (113 checks on x64 & x86): `DemandRegistry` (including edge delivery order when two threads cross 0/1 at once), `ObservationChannel`, `SampleBarrier`, `CallScopeStack`, `SafePointQueue`, `ReadBatchSafe`, allocation-free `ModuleTable::IsInModule`, live `InputIsolationController` / `ScopedInputIsolationLease` (`user32` hooks + `PulseVirtualKey` + `PostSyntheticRawKey` + per-channel call telemetry), and `CursorLeaseController` / `ScopedCursorLease` (`user32` cursor visibility, clipping, and reentrancy-safe `WM_SETCURSOR` handling).
+- `test_handoff_lease` (42 checks on x64 and x86): competing owners, all six schedules of engine writes during a handoff plus two negative controls, release ordering, release from inside a callback, stale generations and restore faults.
+- `test_hooks_native` (192 checks on x64, 115 on x86): chained inline and IAT removal in both orders, prefixed branches, mixed page protection, named group failures, live detours with RIP-relative relocation and `jmp [rip]` thunks, x64 detours when all nearby memory is reserved, far patches, foreign-hook detection, mid-function register preservation under hot attach and remove, shadow vtables, `FindVTablesBySlot`, a live `dinput8` vtable hook, group rollback and retry, and 8-thread rundown.
+- `test_interventions` (113 checks on x64 and x86): demand leases including two threads crossing at once, observation channels, sample barriers, call scopes, safe-point queues, batched safe reads, module lookups, and live input and cursor leases on `user32`.
 
-## First Real-World Validation Target
-- `Syndacite-Director` (`F:\Development\Projects\Syndacite-Director`) — native x64 cinematics toolkit for Assassin's Creed Syndicate (AnvilNext 2.0 / D3D11 / `.UBX1` runtime-unpacked PE, 100% zero-`.text`-byte architecture using heap `ShadowVTableHook` + `FindVTablesBySlot` + external OS/DirectInput hooks).
+</details>
+
+<details>
+<summary>Things to know before you ship a hook</summary>
+
+**x64 targets with no free memory nearby.** Inline and mid-function hooks use a five-byte jump by default. If no page can be found within reach, `Install` returns `AllocationFailed`. Setting `allow_far_patch = true` allows a 14-byte absolute jump in that case only (it does nothing on x86). Only turn it on after checking that all the displaced bytes belong to the target and nothing jumps into the middle of them, and cover them with a preimage check. The far patch refuses early returns, calls whose return address would land inside the patch, and RIP-relative references the trampoline cannot reach. Either patch size needs the whole displaced span inside one executable memory region.
+
+**Removing hooks another tool also hooked.** Remove hooks in reverse order of installation. If another tool has since replaced the bytes or import slot, `Remove()` returns `ForeignHookDetected` and leaves your hook in place. Keep the hook object, its callbacks and your module alive until the other tool detaches, then try again. Check the result before you destroy the hook or unload. Import slots are swapped atomically; inline and mid-function hooks compare bytes while threads are suspended (if enabled), so serialize your own changes to the same target.
+
+**Group failures.** `HookGroup::Commit()` reports the group, hook kind and name of the hook that failed (unnamed hooks get a 1-based position). If the rollback also fails, both errors are reported. Check `Rollback()` before releasing the group, since a failed rollback can leave hooks installed.
+
+</details>
+
+## License
+
+No licence has been declared for KinHook yet. It includes [Zydis](https://github.com/zyantific/zydis) v4.1.0 in `third_party/zydis`, which is MIT licensed.

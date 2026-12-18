@@ -1,4 +1,4 @@
-#include "xhook/core/target.hpp"
+#include "kinhook/core/target.hpp"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -9,9 +9,9 @@
 #include <cstring>
 #include <limits>
 
-#include "xhook/core/memory.hpp"
+#include "kinhook/core/memory.hpp"
 
-namespace xhook::target {
+namespace kinhook::target {
 namespace {
 
 bool FillModuleInfo(HMODULE mod, ModuleInfo* out) {
@@ -400,4 +400,4 @@ bool IsSectionPopulated(const ModuleInfo& mod, const char* section_name,
   return false;
 }
 
-}  // namespace xhook::target
+}  // namespace kinhook::target

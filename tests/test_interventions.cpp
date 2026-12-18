@@ -13,9 +13,9 @@
 #endif
 #include <windows.h>
 
-#include "xhook/xhook.hpp"
+#include "kinhook/kinhook.hpp"
 
-using namespace xhook;
+using namespace kinhook;
 
 namespace {
 
@@ -289,7 +289,7 @@ void TestInputIsolationLease() {
   CHECK(json_now.find("\"vk_pulse_hits\":") != std::string::npos);
 
   // Synthetic RawInput key delivery via WM_INPUT + GetRawInputData detour!
-  HWND msg_hwnd = CreateWindowExW(0, L"STATIC", L"xhook_raw_test", 0, 0, 0, 0, 0,
+  HWND msg_hwnd = CreateWindowExW(0, L"STATIC", L"kinhook_raw_test", 0, 0, 0, 0, 0,
                                   HWND_MESSAGE, nullptr, GetModuleHandleW(nullptr), nullptr);
   CHECK(msg_hwnd != nullptr);
   if (msg_hwnd) {

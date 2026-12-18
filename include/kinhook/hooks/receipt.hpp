@@ -5,10 +5,10 @@
 #include <string>
 #include <vector>
 
-#include "xhook/core/provenance.hpp"
-#include "xhook/core/types.hpp"
+#include "kinhook/core/provenance.hpp"
+#include "kinhook/core/types.hpp"
 
-namespace xhook::hooks {
+namespace kinhook::hooks {
 
 enum class HookKind : uint8_t {
   InlineDetour,
@@ -56,4 +56,4 @@ struct HookReceipt {
   std::string ToJson() const;
 };
 
-}  // namespace xhook::hooks
+}  // namespace kinhook::hooks

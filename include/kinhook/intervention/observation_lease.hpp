@@ -9,9 +9,9 @@
 #include <unordered_map>
 #include <vector>
 
-#include "xhook/core/types.hpp"
+#include "kinhook/core/types.hpp"
 
-namespace xhook::intervention {
+namespace kinhook::intervention {
 
 struct ObservationRecord {
   uint64_t timestamp_qpc{0};
@@ -190,4 +190,4 @@ class ObservationChannel {
   size_t count_{0};
 };
 
-}  // namespace xhook::intervention
+}  // namespace kinhook::intervention

@@ -5,12 +5,12 @@
 #include <string>
 #include <vector>
 
-#include "xhook/core/target.hpp"
-#include "xhook/core/types.hpp"
-#include "xhook/hooks/receipt.hpp"
-#include "xhook/lifecycle/rundown.hpp"
+#include "kinhook/core/target.hpp"
+#include "kinhook/core/types.hpp"
+#include "kinhook/hooks/receipt.hpp"
+#include "kinhook/lifecycle/rundown.hpp"
 
-namespace xhook::hooks {
+namespace kinhook::hooks {
 
 union alignas(16) XmmReg {
   uint8_t u8[16];
@@ -84,4 +84,4 @@ class MidHook {
   std::unique_ptr<Impl> impl_;
 };
 
-}  // namespace xhook::hooks
+}  // namespace kinhook::hooks

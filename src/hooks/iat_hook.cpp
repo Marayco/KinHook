@@ -1,4 +1,4 @@
-#include "xhook/hooks/iat_hook.hpp"
+#include "kinhook/hooks/iat_hook.hpp"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -7,7 +7,7 @@
 
 #include <cstring>
 
-namespace xhook::hooks {
+namespace kinhook::hooks {
 namespace {
 
 void** FindIatSlot(uintptr_t module_base, const std::string& import_dll,
@@ -160,4 +160,4 @@ Status IatHook::Remove() {
   return receipt_.last_status;
 }
 
-}  // namespace xhook::hooks
+}  // namespace kinhook::hooks

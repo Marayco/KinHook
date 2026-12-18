@@ -1,11 +1,11 @@
-#include "xhook/hooks/receipt.hpp"
+#include "kinhook/hooks/receipt.hpp"
 
 #include <cstdio>
 #include <cstring>
 
-#include "xhook/core/memory.hpp"
+#include "kinhook/core/memory.hpp"
 
-namespace xhook::hooks {
+namespace kinhook::hooks {
 namespace {
 
 std::string BytesToHex(const std::vector<uint8_t>& bytes) {
@@ -121,4 +121,4 @@ std::string HookReceipt::ToJson() const {
   return out;
 }
 
-}  // namespace xhook::hooks
+}  // namespace kinhook::hooks

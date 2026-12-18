@@ -1,11 +1,11 @@
-#include "xhook/lifecycle/rundown.hpp"
+#include "kinhook/lifecycle/rundown.hpp"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
 
-namespace xhook::lifecycle {
+namespace kinhook::lifecycle {
 
 size_t CallbackRundown::CurrentStripe() noexcept {
   // Fast integer hash of Win32 TID into cache-line-aligned stripes.
@@ -41,4 +41,4 @@ ProcessPinRegistry& GlobalPinRegistry() {
   return reg;
 }
 
-}  // namespace xhook::lifecycle
+}  // namespace kinhook::lifecycle

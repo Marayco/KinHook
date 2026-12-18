@@ -1,4 +1,4 @@
-#include "xhook/hooks/hook_engine.hpp"
+#include "kinhook/hooks/hook_engine.hpp"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -13,10 +13,10 @@
 #include <vector>
 
 #include "Zydis.h"
-#include "xhook/core/memory.hpp"
-#include "xhook/core/provenance.hpp"
+#include "kinhook/core/memory.hpp"
+#include "kinhook/core/provenance.hpp"
 
-namespace xhook::hooks {
+namespace kinhook::hooks {
 namespace {
 
 constexpr size_t kPatchSize = 5;  // E9 rel32 on both x86 and near-relay x64.
@@ -784,4 +784,4 @@ lifecycle::CallbackRundown& InlineHook::Rundown() noexcept {
   return impl_->rundown;
 }
 
-}  // namespace xhook::hooks
+}  // namespace kinhook::hooks

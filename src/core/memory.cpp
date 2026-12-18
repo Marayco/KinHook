@@ -1,4 +1,4 @@
-#include "xhook/core/memory.hpp"
+#include "kinhook/core/memory.hpp"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -11,7 +11,7 @@
 #include <cstring>
 #include <limits>
 
-namespace xhook::memory {
+namespace kinhook::memory {
 namespace {
 
 int FaultFilter(DWORD code) noexcept {
@@ -233,4 +233,4 @@ bool ReadBatchSafe(const ReadSpan* spans, size_t count) noexcept {
   return true;
 }
 
-}  // namespace xhook::memory
+}  // namespace kinhook::memory

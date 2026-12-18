@@ -5,11 +5,11 @@
 #include <string>
 #include <vector>
 
-#include "xhook/core/types.hpp"
-#include "xhook/hooks/hook_group.hpp"
-#include "xhook/intervention/demand_lease.hpp"
+#include "kinhook/core/types.hpp"
+#include "kinhook/hooks/hook_group.hpp"
+#include "kinhook/intervention/demand_lease.hpp"
 
-namespace xhook::intervention {
+namespace kinhook::intervention {
 
 // Provenance filter policy for CursorLeaseController.
 enum class CursorFilterMode : uint8_t {
@@ -124,4 +124,4 @@ class ScopedCursorLease {
   OwnerToken token_{};
 };
 
-}  // namespace xhook::intervention
+}  // namespace kinhook::intervention

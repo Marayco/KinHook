@@ -4,7 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace xhook::lifecycle {
+namespace kinhook::lifecycle {
 
 // Bounded-depth per-thread call-stack scope for correlating outer hook
 // boundaries with inner hooks on the same thread without heap allocation.
@@ -113,4 +113,4 @@ class ReentrancyGuard {
   bool acquired_{false};
 };
 
-}  // namespace xhook::lifecycle
+}  // namespace kinhook::lifecycle

@@ -1,4 +1,4 @@
-#include "xhook/core/provenance.hpp"
+#include "kinhook/core/provenance.hpp"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -12,10 +12,10 @@
 #include <memory>
 #include <mutex>
 
-#include "xhook/core/memory.hpp"
-#include "xhook/core/target.hpp"
+#include "kinhook/core/memory.hpp"
+#include "kinhook/core/target.hpp"
 
-namespace xhook::provenance {
+namespace kinhook::provenance {
 
 namespace {
 
@@ -191,4 +191,4 @@ ForeignPatchInfo InspectTargetPrologue(uintptr_t target) {
   return info;
 }
 
-}  // namespace xhook::provenance
+}  // namespace kinhook::provenance

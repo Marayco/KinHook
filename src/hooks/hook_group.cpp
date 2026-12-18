@@ -1,6 +1,6 @@
-#include "xhook/hooks/hook_group.hpp"
+#include "kinhook/hooks/hook_group.hpp"
 
-namespace xhook::hooks {
+namespace kinhook::hooks {
 
 HookGroup::~HookGroup() { Rollback(); }
 
@@ -150,4 +150,4 @@ std::string HookGroup::ToJson() const {
   return out;
 }
 
-}  // namespace xhook::hooks
+}  // namespace kinhook::hooks

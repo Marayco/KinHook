@@ -14,7 +14,7 @@ $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Compon
 if (-not $vsPath) { throw "Visual Studio with C++ x86/x64 tools not found." }
 
 function Build-Arch([string]$targetArch) {
-  Write-Host "=== Building XHook ($targetArch, $Config) ===" -ForegroundColor Cyan
+  Write-Host "=== Building KinHook ($targetArch, $Config) ===" -ForegroundColor Cyan
   $vcvars = Join-Path $vsPath "VC\Auxiliary\Build\vcvarsall.bat"
   $vcvarsArg = if ($targetArch -eq 'x64') { 'amd64' } else { 'x86' }
   $outDir = Join-Path $root "build\$targetArch-$Config"
@@ -60,7 +60,7 @@ function Build-Arch([string]$targetArch) {
     $cmdLines += "cl /nologo /c /std:c++17 /EHsc /W4 /wd4100 /DZYDIS_STATIC_BUILD /DZYCORE_STATIC_BUILD $optFlags $incFlags `"$full`" /Fo`"$obj`" || exit /b 1"
   }
 
-  $libPath = Join-Path $outDir "xhook.lib"
+  $libPath = Join-Path $outDir "kinhook.lib"
   $cmdLines += "lib /nologo /OUT:`"$libPath`" $($objs -join ' ') || exit /b 1"
 
   # Build tests
@@ -74,7 +74,7 @@ function Build-Arch([string]$targetArch) {
   $bat = Join-Path $outDir "build.cmd"
   Set-Content -Path $bat -Value ($cmdLines -join "`r`n") -Encoding ASCII
   & cmd.exe /c "`"$bat`""
-  if ($LASTEXITCODE -ne 0) { throw "XHook build failed for $targetArch ($LASTEXITCODE)" }
+  if ($LASTEXITCODE -ne 0) { throw "KinHook build failed for $targetArch ($LASTEXITCODE)" }
 
   if ($RunTests) {
     foreach ($t in $tests) {
@@ -88,5 +88,5 @@ function Build-Arch([string]$targetArch) {
 
 if ($Arch -eq 'both' -or $Arch -eq 'x64') { Build-Arch 'x64' }
 if ($Arch -eq 'both' -or $Arch -eq 'x86') { Build-Arch 'x86' }
-if ($RunTests) { Write-Host "=== XHook build & tests PASSED ===" -ForegroundColor Green }
-else { Write-Host "=== XHook build PASSED (tests skipped) ===" -ForegroundColor Green }
+if ($RunTests) { Write-Host "=== KinHook build & tests PASSED ===" -ForegroundColor Green }
+else { Write-Host "=== KinHook build PASSED (tests skipped) ===" -ForegroundColor Green }

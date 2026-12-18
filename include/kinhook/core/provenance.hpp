@@ -4,7 +4,7 @@
 #include <string>
 #include <vector>
 
-namespace xhook::provenance {
+namespace kinhook::provenance {
 
 struct ModuleSpan {
   uintptr_t base{0};
@@ -67,4 +67,4 @@ struct ForeignPatchInfo {
 // (IHHook, ACUFixes, etc.).
 ForeignPatchInfo InspectTargetPrologue(uintptr_t target);
 
-}  // namespace xhook::provenance
+}  // namespace kinhook::provenance

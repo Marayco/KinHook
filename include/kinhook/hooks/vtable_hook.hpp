@@ -6,10 +6,10 @@
 #include <string>
 #include <vector>
 
-#include "xhook/core/types.hpp"
-#include "xhook/hooks/receipt.hpp"
+#include "kinhook/core/types.hpp"
+#include "kinhook/hooks/receipt.hpp"
 
-namespace xhook::hooks {
+namespace kinhook::hooks {
 
 // COM-safe per-instance Shadow VTable hook.
 // Clones a COM/C++ object's vtable along with optional negative-offset prefix
@@ -21,7 +21,7 @@ namespace xhook::hooks {
 // identity (such as Windows System32\dinput8.dll hresPvVtbl checks against
 // &c_vtblDirectInput8W / &c_vtblCDIDevW) reject cloned lpVtbl pointers with
 // E_INVALIDARG! For those COM classes, leave instance->lpVtbl untouched and use
-// xhook::hooks::InlineHook on the native vtable method targets instead.
+// kinhook::hooks::InlineHook on the native vtable method targets instead.
 class ShadowVTableHook {
  public:
   ShadowVTableHook() = default;
@@ -89,4 +89,4 @@ class ShadowVTableHook {
   HookReceipt receipt_;
 };
 
-}  // namespace xhook::hooks
+}  // namespace kinhook::hooks

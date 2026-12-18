@@ -10,10 +10,10 @@
 #include <thread>
 #include <vector>
 
-#include "xhook/intervention/handoff_lease.hpp"
+#include "kinhook/intervention/handoff_lease.hpp"
 
-using namespace xhook;
-using namespace xhook::intervention;
+using namespace kinhook;
+using namespace kinhook::intervention;
 
 namespace {
 

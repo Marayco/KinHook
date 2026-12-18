@@ -1,4 +1,4 @@
-#include "xhook/intervention/cursor_lease.hpp"
+#include "kinhook/intervention/cursor_lease.hpp"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -10,11 +10,11 @@
 #include <memory>
 #include <mutex>
 
-#include "xhook/core/target.hpp"
-#include "xhook/hooks/hook_engine.hpp"
-#include "xhook/lifecycle/call_scope.hpp"
+#include "kinhook/core/target.hpp"
+#include "kinhook/hooks/hook_engine.hpp"
+#include "kinhook/lifecycle/call_scope.hpp"
 
-namespace xhook::intervention {
+namespace kinhook::intervention {
 namespace {
 
 struct CursorReentrancyTag {};
@@ -351,4 +351,4 @@ CursorLeaseController& GlobalCursorLease() {
   return instance;
 }
 
-}  // namespace xhook::intervention
+}  // namespace kinhook::intervention

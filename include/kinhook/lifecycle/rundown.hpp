@@ -10,7 +10,7 @@
 #include <thread>
 #include <vector>
 
-namespace xhook::lifecycle {
+namespace kinhook::lifecycle {
 
 // Lock-free striped callback rundown designed for heavily multi-threaded
 // engine worker graphs (e.g., AnvilNext 2.0, Fox Engine jobs).
@@ -165,4 +165,4 @@ class ProcessPinRegistry {
 
 ProcessPinRegistry& GlobalPinRegistry();
 
-}  // namespace xhook::lifecycle
+}  // namespace kinhook::lifecycle

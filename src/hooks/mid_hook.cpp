@@ -1,4 +1,4 @@
-#include "xhook/hooks/mid_hook.hpp"
+#include "kinhook/hooks/mid_hook.hpp"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -9,11 +9,11 @@
 #include <cstring>
 #include <vector>
 
-#include "xhook/core/memory.hpp"
-#include "xhook/core/provenance.hpp"
-#include "xhook/hooks/hook_engine.hpp"
+#include "kinhook/core/memory.hpp"
+#include "kinhook/core/provenance.hpp"
+#include "kinhook/hooks/hook_engine.hpp"
 
-namespace xhook::hooks {
+namespace kinhook::hooks {
 namespace {
 
 struct MidDispatchData {
@@ -27,7 +27,7 @@ struct MidDispatchData {
 // Invoked from the generated assembly stub with full 16-byte stack alignment.
 // Returns the exact native continuation address (trampoline_addr unless the
 // callback explicitly redirected ctx.rip / ctx.eip).
-extern "C" uintptr_t __cdecl XHookMidDispatch(MidHookContext* ctx, MidDispatchData* data) {
+extern "C" uintptr_t __cdecl KinHookMidDispatch(MidHookContext* ctx, MidDispatchData* data) {
   if (!ctx || !data) return 0;
   // Wait for atomic trampoline publication if a concurrent thread hits the
   // hook in the sub-microsecond window between patch write and pointer store.
@@ -339,7 +339,7 @@ Status MidHook::Install(const MidHookConfig& config) {
   const auto built = BuildX64MidStub(
       base, reinterpret_cast<uintptr_t>(base),
       reinterpret_cast<uintptr_t>(impl->dispatch_data), config.target,
-      reinterpret_cast<uintptr_t>(&XHookMidDispatch));
+      reinterpret_cast<uintptr_t>(&KinHookMidDispatch));
 
   // Register dynamic Windows x64 UNWIND_INFO with RBX as FrameRegister so SEH
   // and stack walkers traverse our MidHook stub cleanly even after dynamic
@@ -377,7 +377,7 @@ Status MidHook::Install(const MidHookConfig& config) {
       RtlAddFunctionTable(impl->runtime_func, 1, reinterpret_cast<DWORD64>(base)) != FALSE;
 #else
   BuildX86MidStub(base, reinterpret_cast<uintptr_t>(impl->dispatch_data), config.target,
-                  reinterpret_cast<uintptr_t>(&XHookMidDispatch));
+                  reinterpret_cast<uintptr_t>(&KinHookMidDispatch));
 #endif
 
   FlushInstructionCache(GetCurrentProcess(), impl->stub_page, kStubPageSize);
@@ -396,13 +396,13 @@ Status MidHook::Install(const MidHookConfig& config) {
   // or better: pass rundown disabled? No—InlineHook patches target and returns
   // immediately, so fill trampoline_addr BEFORE another thread enters by holding
   // BeginRetire during Install, then filling trampoline_addr, then Reset()!
-  // Wait: if another thread hits stub while retiring, XHookMidDispatch returns
+  // Wait: if another thread hits stub while retiring, KinHookMidDispatch returns
   // trampoline_addr — which must already be non-zero!
   // Solution: pass a pre-allocated trampoline? Wait: InlineHook suspends threads
   // during write, and right after Install we immediately write trampoline_addr!
   // Even safer: if data->trampoline_addr == 0 (impossible if we patch after? No,
   // suspend threads returns right before Install returns). Let's read trampoline
-  // via atomic store; better yet, let's guard against 0 inside XHookMidDispatch?
+  // via atomic store; better yet, let's guard against 0 inside KinHookMidDispatch?
   // Actually, InlineHook suspends threads ONLY during the memcpy, so a thread
   // could enter the stub in the nanosecond between ResumeThread and trampoline_addr=.
   // Let's eliminate even that nanosecond race completely:
@@ -481,4 +481,4 @@ lifecycle::CallbackRundown& MidHook::Rundown() noexcept {
   return impl_->inner.Rundown();
 }
 
-}  // namespace xhook::hooks
+}  // namespace kinhook::hooks

@@ -10,9 +10,9 @@
 #include <string>
 #include <vector>
 
-#include "xhook/core/types.hpp"
+#include "kinhook/core/types.hpp"
 
-namespace xhook::intervention {
+namespace kinhook::intervention {
 
 // Explicit completion signal decoupled from the retired payload so callers
 // can inspect or wait on completion even after payload reclamation.
@@ -338,4 +338,4 @@ class HandoffCoordinator {
   std::atomic<bool> restoration_fault_{false};
 };
 
-}  // namespace xhook::intervention
+}  // namespace kinhook::intervention

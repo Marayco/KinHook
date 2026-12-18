@@ -6,9 +6,9 @@
 #include <mutex>
 #include <string>
 
-#include "xhook/core/types.hpp"
+#include "kinhook/core/types.hpp"
 
-namespace xhook::intervention {
+namespace kinhook::intervention {
 
 // Engine-agnostic multi-hook Participant Consensus / Epoch Barrier.
 // Generalized from MGSV-MVM's AuthoredSampleClock/NativeFrameClock:
@@ -139,4 +139,4 @@ class SampleBarrier {
   std::array<std::atomic<uint64_t>, kMaxChannels> decline_counts_{};
 };
 
-}  // namespace xhook::intervention
+}  // namespace kinhook::intervention

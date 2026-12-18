@@ -1,10 +1,10 @@
-#include "xhook/hooks/vtable_hook.hpp"
+#include "kinhook/hooks/vtable_hook.hpp"
 
 #include <cstring>
 
-#include "xhook/core/memory.hpp"
+#include "kinhook/core/memory.hpp"
 
-namespace xhook::hooks {
+namespace kinhook::hooks {
 
 ShadowVTableHook::~ShadowVTableHook() { Detach(); }
 
@@ -151,4 +151,4 @@ void ShadowVTableHook::AbandonInstance() noexcept {
   receipt_.last_status = Status::Ok("Shadow VTable abandoned after object destruction");
 }
 
-}  // namespace xhook::hooks
+}  // namespace kinhook::hooks

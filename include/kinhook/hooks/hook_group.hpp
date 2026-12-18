@@ -4,14 +4,14 @@
 #include <string>
 #include <vector>
 
-#include "xhook/core/target.hpp"
-#include "xhook/core/types.hpp"
-#include "xhook/hooks/hook_engine.hpp"
-#include "xhook/hooks/iat_hook.hpp"
-#include "xhook/hooks/mid_hook.hpp"
-#include "xhook/hooks/receipt.hpp"
+#include "kinhook/core/target.hpp"
+#include "kinhook/core/types.hpp"
+#include "kinhook/hooks/hook_engine.hpp"
+#include "kinhook/hooks/iat_hook.hpp"
+#include "kinhook/hooks/mid_hook.hpp"
+#include "kinhook/hooks/receipt.hpp"
 
-namespace xhook::hooks {
+namespace kinhook::hooks {
 
 // Transactional verified hook group:
 // 1. Evaluates every preimage invariant across the group before patching.
@@ -63,4 +63,4 @@ class HookGroup {
   std::vector<IatEntry> iat_entries_;
 };
 
-}  // namespace xhook::hooks
+}  // namespace kinhook::hooks

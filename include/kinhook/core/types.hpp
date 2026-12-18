@@ -4,7 +4,7 @@
 #include <cstddef>
 #include <string>
 
-namespace xhook {
+namespace kinhook {
 
 enum class Architecture : uint8_t {
   X86 = 32,
@@ -16,7 +16,7 @@ inline constexpr Architecture kCurrentArch = Architecture::X64;
 #elif defined(_M_IX86) || defined(__i386__)
 inline constexpr Architecture kCurrentArch = Architecture::X86;
 #else
-#error "XHook supports Windows x86 and x64."
+#error "KinHook supports Windows x86 and x64."
 #endif
 
 enum class StatusCode : uint32_t {
@@ -175,4 +175,4 @@ inline std::string HexAddress(uintptr_t addr) {
   return buf;
 }
 
-}  // namespace xhook
+}  // namespace kinhook

@@ -1,11 +1,11 @@
-# XHook contributor guide
+# KinHook contributor guide
 
 ## Start here
 
-- Read the [founding charter](Docs/XHook_Project_Overview_and_Founding_Charter.pdf) for the project scope, roadmap, and open decisions.
-- Read the [research paper](Docs/XHook_Research_Paper_Scoped_Runtime_Interventions.pdf) for prior art, proposed semantics, and the experimental plan. Editable Word copies are in `Docs/`.
+- Read the [founding charter](Docs/KinHook_Project_Overview_and_Founding_Charter.pdf) for the project scope, roadmap, and open decisions.
+- Read the [research paper](Docs/KinHook_Research_Paper_Scoped_Runtime_Interventions.pdf) for prior art, proposed semantics, and the experimental plan. Editable Word copies are in `Docs/`.
 
-XHook is a single-repository Windows x86/x64 project for game cinematics, engine tooling, and runtime analysis. It explores how independent tools can observe and temporarily influence a native runtime while making ownership, scope, conflicts, and release explicit.
+KinHook is a single-repository Windows x86/x64 project for game cinematics, engine tooling, and runtime analysis. It explores how independent tools can observe and temporarily influence a native runtime while making ownership, scope, conflicts, and release explicit.
 
 ## Current phase
 

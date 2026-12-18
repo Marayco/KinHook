@@ -3,10 +3,10 @@
 #include <cstdint>
 #include <string>
 
-#include "xhook/core/types.hpp"
-#include "xhook/hooks/receipt.hpp"
+#include "kinhook/core/types.hpp"
+#include "kinhook/hooks/receipt.hpp"
 
-namespace xhook::hooks {
+namespace kinhook::hooks {
 
 struct IatHookConfig {
   std::string name;
@@ -58,4 +58,4 @@ class IatHook {
   HookReceipt receipt_;
 };
 
-}  // namespace xhook::hooks
+}  // namespace kinhook::hooks
