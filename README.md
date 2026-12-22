@@ -1,6 +1,6 @@
 # KinHook
 
-![License: not declared](https://img.shields.io/badge/license-not_declared-lightgrey.svg) ![Platform: Windows x86 | x64](https://img.shields.io/badge/platform-Windows_x86_%7C_x64-blue.svg) ![C++17](https://img.shields.io/badge/C%2B%2B-17-00599C.svg)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE) ![Platform: Windows x86 | x64](https://img.shields.io/badge/platform-Windows_x86_%7C_x64-blue.svg) ![C++17](https://img.shields.io/badge/C%2B%2B-17-00599C.svg)
 
 A C++17 hooking library for Windows x86 and x64 that installs hooks safely next to other tools and takes them out cleanly.
 
@@ -105,4 +105,4 @@ This builds `kinhook.lib` for x64 and x86 and runs the three test programs on ea
 
 ## License
 
-No licence has been declared for KinHook yet. It includes [Zydis](https://github.com/zyantific/zydis) v4.1.0 in `third_party/zydis`, which is MIT licensed.
+KinHook is released under the [MIT License](LICENSE). It includes [Zydis](https://github.com/zyantific/zydis) v4.1.0 in `third_party/zydis`, which has its own MIT licence.
