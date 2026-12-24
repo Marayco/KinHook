@@ -67,6 +67,19 @@ class InlineHook {
   lifecycle::CallbackRundown& Rundown() noexcept;
 
  private:
+  friend class MidHook;
+
+  // Generated code between the patch and the trampoline. A thread that has left the
+  // stub for the callback still returns into both pages, so its IP alone does not show
+  // that they are in use; in_flight counts those threads.
+  struct EntryStub {
+    uintptr_t start{0};
+    uintptr_t end{0};
+    const volatile long* in_flight{nullptr};
+  };
+
+  Status RemoveBehindStub(uint32_t drain_timeout_ms, const EntryStub& stub);
+
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };
@@ -76,5 +89,11 @@ class InlineHook {
 // executable trampolines or mid-hook stubs to prevent hot-path UAF crashes.
 bool WaitUntilNoThreadInRange(uintptr_t range_start, uintptr_t range_end,
                               uint32_t timeout_ms = 2000);
+
+// As above for two ranges at once, and also until *in_flight is zero. All three are
+// read while the other threads are stopped, so no thread can move between them unseen.
+// A null range or counter is skipped.
+bool WaitUntilIdle(uintptr_t first_start, uintptr_t first_end, uintptr_t second_start,
+                   uintptr_t second_end, const volatile long* in_flight, uint32_t timeout_ms);
 
 }  // namespace kinhook::hooks

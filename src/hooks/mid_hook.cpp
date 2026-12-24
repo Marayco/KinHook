@@ -22,7 +22,11 @@ struct MidDispatchData {
   uintptr_t original_target{0};
   uintptr_t trampoline_addr{0};
   lifecycle::CallbackRundown* rundown{nullptr};
+  // Threads between the stub's entry and the point where it has stored where to go on.
+  // Counted by the stub itself; the rundown only covers the callback.
+  volatile long in_flight{0};
 };
+static_assert(sizeof(long) == 4, "the stub counts with a 32-bit increment");
 
 // Invoked from the generated assembly stub with full 16-byte stack alignment.
 // Returns the exact native continuation address (trampoline_addr unless the
@@ -110,6 +114,8 @@ struct StubBuildResult {
 StubBuildResult BuildX64MidStub(uint8_t* stub_buf, uintptr_t stub_addr,
                                 uintptr_t data_addr, uintptr_t target_addr,
                                 uintptr_t dispatch_fn_addr) {
+  const uint64_t in_flight_addr =
+      static_cast<uint64_t>(data_addr) + offsetof(MidDispatchData, in_flight);
   std::vector<uint8_t> c;
   c.reserve(512);
 
@@ -137,6 +143,11 @@ StubBuildResult BuildX64MidStub(uint8_t* stub_buf, uintptr_t stub_addr,
   // Save RFLAGS: pushfq; pop rax; mov [rsp+0x100], rax
   AppendBytes(c, {0x9C, 0x58});
   EmitGprRspDisp32(c, 0, 0x100, false);
+
+  // mov rax, &data->in_flight; lock inc dword ptr [rax]
+  AppendBytes(c, {0x48, 0xB8});
+  AppendU64(c, in_flight_addr);
+  AppendBytes(c, {0xF0, 0xFF, 0x00});
 
   // Save original RSP = rsp + 0x198 into ctx.rsp [rsp+0x180]
   AppendBytes(c, {0x48, 0x8D, 0x84, 0x24});
@@ -168,6 +179,12 @@ StubBuildResult BuildX64MidStub(uint8_t* stub_buf, uintptr_t stub_addr,
   // mov rsp, rbx
   AppendBytes(c, {0x48, 0x89, 0xDC});
   EmitGprRspDisp32(c, 0, 0x190, false);
+
+  // From here to the final `ret` the thread's IP stays in the stub.
+  // mov rax, &data->in_flight; lock dec dword ptr [rax]
+  AppendBytes(c, {0x48, 0xB8});
+  AppendU64(c, in_flight_addr);
+  AppendBytes(c, {0xF0, 0xFF, 0x08});
 
   // Restore XMM0..XMM15
   for (uint8_t i = 0; i < 16; ++i) EmitXmmRspDisp32(c, i, static_cast<int32_t>(i * 16), true);
@@ -218,6 +235,8 @@ size_t BuildX86MidStub(uint8_t* stub_buf, uintptr_t data_addr, uintptr_t target_
                        uintptr_t dispatch_fn_addr) {
   // Frame layout: [esp + 0x00 .. 0xAF] = MidHookContext, [esp + 0xB0] = continuation EIP.
   // orig_esp == esp + 0xB4.
+  const uint32_t in_flight_addr =
+      static_cast<uint32_t>(data_addr + offsetof(MidDispatchData, in_flight));
   std::vector<uint8_t> c;
   c.reserve(320);
 
@@ -235,6 +254,11 @@ size_t BuildX86MidStub(uint8_t* stub_buf, uintptr_t data_addr, uintptr_t target_
   // Save EFLAGS: pushfd; pop eax; mov [esp+0x80], eax
   AppendBytes(c, {0x9C, 0x58});
   EmitGprEspDisp32(c, 0, 0x80, false);
+
+  // mov eax, &data->in_flight; lock inc dword ptr [eax]
+  c.push_back(0xB8);
+  AppendU32(c, in_flight_addr);
+  AppendBytes(c, {0xF0, 0xFF, 0x00});
 
   // Save orig ESP = esp + 0xB4 into ctx.esp [esp+0xA0]
   AppendBytes(c, {0x8D, 0x84, 0x24});
@@ -261,6 +285,12 @@ size_t BuildX86MidStub(uint8_t* stub_buf, uintptr_t data_addr, uintptr_t target_
 
   // Store returned continuation EIP into [esp + 0xB0]
   EmitGprEspDisp32(c, 0, 0xB0, false);
+
+  // From here to the final `ret` the thread's IP stays in the stub.
+  // mov eax, &data->in_flight; lock dec dword ptr [eax]
+  c.push_back(0xB8);
+  AppendU32(c, in_flight_addr);
+  AppendBytes(c, {0xF0, 0xFF, 0x08});
 
   // Restore XMM0..XMM7
   for (uint8_t i = 0; i < 8; ++i) EmitXmmEspDisp32(c, i, static_cast<int32_t>(i * 16), true);
@@ -295,15 +325,34 @@ struct MidHook::Impl {
   HookReceipt receipt;
 };
 
+namespace {
+
+// A stub that Remove() could not free still has a thread in it, and that thread uses the
+// rundown inside Impl. Give up the memory instead of freeing it under the thread.
+template <typename Impl>
+void DropImpl(std::unique_ptr<Impl>& impl) {
+  if (impl && impl->stub_page) {
+    (void)impl.release();
+  } else {
+    impl.reset();
+  }
+}
+
+}  // namespace
+
 MidHook::MidHook() = default;
 
-MidHook::~MidHook() { Remove(); }
+MidHook::~MidHook() {
+  Remove();
+  DropImpl(impl_);
+}
 
 MidHook::MidHook(MidHook&& other) noexcept : impl_(std::move(other.impl_)) {}
 
 MidHook& MidHook::operator=(MidHook&& other) noexcept {
   if (this != &other) {
     Remove();
+    DropImpl(impl_);
     impl_ = std::move(other.impl_);
   }
   return *this;
@@ -392,21 +441,8 @@ Status MidHook::Install(const MidHookConfig& config) {
   ic.suspend_threads = config.suspend_threads;
   ic.allow_far_patch = config.allow_far_patch;
 
-  // Pause admission while we populate trampoline_addr right after Install,
-  // or better: pass rundown disabled? No—InlineHook patches target and returns
-  // immediately, so fill trampoline_addr BEFORE another thread enters by holding
-  // BeginRetire during Install, then filling trampoline_addr, then Reset()!
-  // Wait: if another thread hits stub while retiring, KinHookMidDispatch returns
-  // trampoline_addr — which must already be non-zero!
-  // Solution: pass a pre-allocated trampoline? Wait: InlineHook suspends threads
-  // during write, and right after Install we immediately write trampoline_addr!
-  // Even safer: if data->trampoline_addr == 0 (impossible if we patch after? No,
-  // suspend threads returns right before Install returns). Let's read trampoline
-  // via atomic store; better yet, let's guard against 0 inside KinHookMidDispatch?
-  // Actually, InlineHook suspends threads ONLY during the memcpy, so a thread
-  // could enter the stub in the nanosecond between ResumeThread and trampoline_addr=.
-  // Let's eliminate even that nanosecond race completely:
-  // Start with a 2-step spin wait if trampoline_addr == 0 (takes < 50 ns on first call)!
+  // A thread can reach the stub before trampoline_addr is stored below;
+  // KinHookMidDispatch waits for it.
   const Status st = impl->inner.Install(ic);
   if (!st) {
 #if defined(_M_X64) || defined(__x86_64__)
@@ -424,30 +460,33 @@ Status MidHook::Install(const MidHookConfig& config) {
   impl->receipt = impl->inner.Receipt();
   impl->receipt.kind = HookKind::MidFunction;
   impl->receipt.last_status = Status::Ok("Mid-function hook installed");
+  DropImpl(impl_);
   impl_ = std::move(impl);
   return impl_->receipt.last_status;
 }
 
 Status MidHook::Remove(uint32_t drain_timeout_ms) {
   if (!impl_) return Status::Ok();
-  const Status st = impl_->inner.Remove(drain_timeout_ms);
+  InlineHook::EntryStub stub;
+  if (impl_->stub_page) {
+    stub.start = reinterpret_cast<uintptr_t>(impl_->stub_page);
+    stub.end = stub.start + 4096;
+    stub.in_flight = &impl_->dispatch_data->in_flight;
+  }
+  const Status st = impl_->inner.RemoveBehindStub(drain_timeout_ms, stub);
   impl_->receipt = impl_->inner.Receipt();
   impl_->receipt.kind = HookKind::MidFunction;
   if (!st) return st;
 
-  // Quiesce every thread's IP out of the register-saving assembly stub BEFORE
-  // removing UNWIND_INFO or freeing stub_page (prevents hot-path UAF crashes
-  // when a worker thread is in the stub prologue/epilogue outside CallbackRundown!).
-  if (impl_->stub_page) {
-    const auto start = reinterpret_cast<uintptr_t>(impl_->stub_page);
-    const auto end = start + 4096;
-    if (!WaitUntilNoThreadInRange(start, end, drain_timeout_ms)) {
-      impl_->receipt.last_status = Status::Error(
-          StatusCode::Timeout,
-          "Mid-hook bytes restored, but a thread IP remained inside stub page; "
-          "stub retained to prevent use-after-free");
-      return impl_->receipt.last_status;
-    }
+  // Covers a second Remove() after the first one timed out: the inner hook is already
+  // off by then and returns at once.
+  if (impl_->stub_page &&
+      !WaitUntilIdle(stub.start, stub.end, 0, 0, stub.in_flight, drain_timeout_ms)) {
+    impl_->receipt.last_status = Status::Error(
+        StatusCode::Timeout,
+        "Mid-hook bytes restored, but a thread remained inside the stub; "
+        "stub retained to prevent use-after-free");
+    return impl_->receipt.last_status;
   }
 
 #if defined(_M_X64) || defined(__x86_64__)

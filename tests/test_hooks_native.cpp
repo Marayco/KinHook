@@ -537,21 +537,8 @@ static void SehFaultMidCallback(hooks::MidHookContext&, void*) {
   if (!ok) g_seh_mid_caught.fetch_add(1, std::memory_order_relaxed);
 }
 
-void TestMidHookSehAndHotMultiThreadStress() {
-  // 1. SEH fault inside MidHook callback
-  g_seh_mid_caught.store(0);
-  hooks::MidHook seh_hook;
-  hooks::MidHookConfig scfg;
-  scfg.name = "SehUnwindMidHook";
-  scfg.target = reinterpret_cast<uintptr_t>(&HotTargetFn);
-  scfg.callback = &SehFaultMidCallback;
-  CHECK(seh_hook.Install(scfg).ok());
-  CHECK(HotTargetFn(10) == ((10 * 3 + 7) ^ 20));
-  CHECK(g_seh_mid_caught.load() == 1);
-  CHECK(seh_hook.Remove().ok());
-
-  // 2. 6 worker threads hammering HotTargetFn continuously across 12 rapid
-  //    MidHook Install/Remove cycles (verifies Thread-IP quiesce & zero UAF!)
+// 6 worker threads hammering HotTargetFn across 12 rapid MidHook Install/Remove cycles.
+void HotMidHookStress() {
   std::atomic<bool> stop{false};
   std::atomic<uint64_t> calls{0};
   std::vector<std::thread> workers;
@@ -588,6 +575,69 @@ void TestMidHookSehAndHotMultiThreadStress() {
   CHECK(ok_cycles == 12);
   CHECK(g_hot_mid_hits.load() > 0);
   CHECK(calls.load() > 1000);
+}
+
+void TestMidHookSehAndHotMultiThreadStress() {
+  // 1. SEH fault inside MidHook callback
+  g_seh_mid_caught.store(0);
+  hooks::MidHook seh_hook;
+  hooks::MidHookConfig scfg;
+  scfg.name = "SehUnwindMidHook";
+  scfg.target = reinterpret_cast<uintptr_t>(&HotTargetFn);
+  scfg.callback = &SehFaultMidCallback;
+  CHECK(seh_hook.Install(scfg).ok());
+  CHECK(HotTargetFn(10) == ((10 * 3 + 7) ^ 20));
+  CHECK(g_seh_mid_caught.load() == 1);
+  CHECK(seh_hook.Remove().ok());
+
+  // 2. On every core, then on two: with more workers than cores a worker is often
+  //    switched out between the callback and the trampoline while the hook is removed.
+  //    The higher priority lets this thread remove the hook the moment it is ready.
+  HotMidHookStress();
+  DWORD_PTR process_mask = 0;
+  DWORD_PTR system_mask = 0;
+  CHECK(GetProcessAffinityMask(GetCurrentProcess(), &process_mask, &system_mask));
+  const DWORD_PTR first = process_mask & (~process_mask + 1);
+  const DWORD_PTR rest = process_mask & ~first;
+  CHECK(SetProcessAffinityMask(GetCurrentProcess(), first | (rest & (~rest + 1))));
+  CHECK(SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL));
+  for (int round = 0; round < 3; ++round) HotMidHookStress();
+  CHECK(SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL));
+  CHECK(SetProcessAffinityMask(GetCurrentProcess(), process_mask));
+}
+
+std::atomic<bool> g_slow_mid_inside{false};
+std::atomic<bool> g_slow_mid_release{false};
+
+void __cdecl SlowMidCallback(hooks::MidHookContext&, void*) {
+  g_slow_mid_inside.store(true);
+  while (!g_slow_mid_release.load()) Sleep(1);
+}
+
+// A removal that times out keeps the stub and the trampoline, so the thread still in the
+// callback returns through them unharmed, also when the hook object is gone by then.
+void TestMidHookKeepsStubForLateCallback() {
+  int result = 0;
+  std::thread worker;
+  {
+    hooks::MidHook hook;
+    hooks::MidHookConfig cfg;
+    cfg.name = "LateCallback";
+    cfg.target = reinterpret_cast<uintptr_t>(&HotTargetFn);
+    cfg.callback = &SlowMidCallback;
+    CHECK(hook.Install(cfg).ok());
+    worker = std::thread([&] { result = HotTargetFn(10); });
+    while (!g_slow_mid_inside.load()) Sleep(1);
+    CHECK(hook.Remove(30).code == StatusCode::Timeout);
+    CHECK(hook.Remove(30).code == StatusCode::Timeout);
+    CHECK(!hook.installed());
+    hooks::MidHook other;
+    hook = std::move(other);
+  }
+  g_slow_mid_release.store(true);
+  worker.join();
+  CHECK(result == ((10 * 3 + 7) ^ 20));
+  CHECK(HotTargetFn(10) == ((10 * 3 + 7) ^ 20));
 }
 
 static hooks::InlineHook g_di_get_state_hook;
@@ -952,6 +1002,7 @@ int main() {
   TestMultiThreadedRundown();
   TestIndirectRipJmpStubAndWinApiHook();
   TestMidHookSehAndHotMultiThreadStress();
+  TestMidHookKeepsStubForLateCallback();
   TestDirectInput8InlineMethodHook();
   TestFindVTablesBySlot();
   TestPatchBoundariesAndBranchPrefixes();

@@ -120,8 +120,9 @@ struct SuspendedThread {
 std::vector<SuspendedThread> SuspendOtherThreads() {
   std::vector<SuspendedThread> list;
   // Pre-reserve BEFORE suspending any thread so vector growth never touches
-  // the process heap while a suspended thread may hold the heap lock.
-  list.reserve(256);
+  // the process heap while a suspended thread may hold the heap lock. A large game
+  // can run several hundred threads, and one left out here would go unchecked.
+  list.reserve(4096);
   const DWORD pid = GetCurrentProcessId();
   const DWORD self_tid = GetCurrentThreadId();
   HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
@@ -664,6 +665,10 @@ Status InlineHook::Install(const InlineHookConfig& config) {
 }
 
 Status InlineHook::Remove(uint32_t drain_timeout_ms) {
+  return RemoveBehindStub(drain_timeout_ms, EntryStub{});
+}
+
+Status InlineHook::RemoveBehindStub(uint32_t drain_timeout_ms, const EntryStub& stub) {
   if (!impl_ || !impl_->installed) return Status::Ok();
 
   auto& r = impl_->receipt;
@@ -716,14 +721,14 @@ Status InlineHook::Remove(uint32_t drain_timeout_ms) {
     return r.last_status;
   }
 
-  // Verify no thread still has its IP inside the trampoline/relay page.
+  // Verify no thread is inside the trampoline/relay page or on its way back to it.
   if (impl_->alloc_page) {
     const auto start = reinterpret_cast<uintptr_t>(impl_->alloc_page);
     const auto end = start + impl_->alloc_size;
-    if (!WaitUntilNoThreadInRange(start, end, drain_timeout_ms)) {
+    if (!WaitUntilIdle(start, end, stub.start, stub.end, stub.in_flight, drain_timeout_ms)) {
       r.last_status = Status::Error(StatusCode::Timeout,
-                                    "Hook bytes restored, but a thread IP remained inside "
-                                    "trampoline; page retained to prevent use-after-free");
+                                    "Hook bytes restored, but a thread remained inside the "
+                                    "hook; trampoline retained to prevent use-after-free");
       return r.last_status;
     }
     impl_->original.store(0, std::memory_order_release);
@@ -737,8 +742,19 @@ Status InlineHook::Remove(uint32_t drain_timeout_ms) {
 
 bool WaitUntilNoThreadInRange(uintptr_t range_start, uintptr_t range_end, uint32_t timeout_ms) {
   if (!range_start || range_end <= range_start) return true;
+  return WaitUntilIdle(range_start, range_end, 0, 0, nullptr, timeout_ms);
+}
+
+bool WaitUntilIdle(uintptr_t first_start, uintptr_t first_end, uintptr_t second_start,
+                   uintptr_t second_end, const volatile long* in_flight, uint32_t timeout_ms) {
   const ULONGLONG deadline = GetTickCount64() + timeout_ms;
   while (true) {
+    // Stopping every thread is slow and holds up the ones this is waiting for, so let the
+    // counter run down first.
+    while (in_flight && *in_flight != 0) {
+      if (GetTickCount64() >= deadline) return false;
+      Sleep(1);
+    }
     auto suspended = SuspendOtherThreads();
     bool any_inside = false;
     for (const auto& t : suspended) {
@@ -750,12 +766,15 @@ bool WaitUntilNoThreadInRange(uintptr_t range_start, uintptr_t range_end, uint32
 #else
         const uintptr_t ip = ctx.Eip;
 #endif
-        if (ip >= range_start && ip < range_end) {
+        if ((ip >= first_start && ip < first_end) || (ip >= second_start && ip < second_end)) {
           any_inside = true;
           break;
         }
       }
     }
+    // GetThreadContext returns only once its thread has stopped, so the counter is
+    // read last.
+    if (in_flight && *in_flight != 0) any_inside = true;
     ResumeAndCloseThreads(suspended);
     if (!any_inside) return true;
     if (GetTickCount64() >= deadline) return false;
