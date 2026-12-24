@@ -72,9 +72,18 @@ function Build-Arch([string]$targetArch) {
   }
 
   $bat = Join-Path $outDir "build.cmd"
-  Set-Content -Path $bat -Value ($cmdLines -join "`r`n") -Encoding ASCII
+  # The folder's path is in the file, and it may hold letters beyond ASCII. cmd.exe reads the file in
+  # the console's code page, so such a file starts by switching to UTF-8, and the page is put back after.
+  $page = $null
+  if (($cmdLines -join '') -match '[^\x00-\x7F]') {
+    $cmdLines = @('@chcp 65001 >nul') + $cmdLines
+    $page = "$(& cmd.exe /d /c 'chcp')" -replace '\D', ''
+  }
+  [IO.File]::WriteAllText($bat, ($cmdLines -join "`r`n") + "`r`n", (New-Object Text.UTF8Encoding $false))
   & cmd.exe /c "`"$bat`""
-  if ($LASTEXITCODE -ne 0) { throw "KinHook build failed for $targetArch ($LASTEXITCODE)" }
+  $code = $LASTEXITCODE
+  if ($page) { & cmd.exe /d /c "chcp $page >nul" }
+  if ($code -ne 0) { throw "KinHook build failed for $targetArch ($code)" }
 
   if ($RunTests) {
     foreach ($t in $tests) {
