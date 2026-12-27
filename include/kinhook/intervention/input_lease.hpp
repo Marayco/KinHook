@@ -65,6 +65,8 @@ class InputIsolationController {
   using TransitionFn = DemandRegistry::TransitionFn;
 
   Status Install(const InputIsolationConfig& cfg = {});
+  // If a hook cannot be taken out, for example because another tool hooked over it, this
+  // returns the reason and all calls pass. Call it again later; Install refuses until then.
   Status Shutdown(uint32_t drain_timeout_ms = 2000);
 
   // Dynamically register additional module bases (e.g., engine input DLLs or

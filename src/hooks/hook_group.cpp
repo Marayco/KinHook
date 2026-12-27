@@ -1,8 +1,30 @@
 #include "kinhook/hooks/hook_group.hpp"
 
-namespace kinhook::hooks {
+#include <type_traits>
 
-HookGroup::~HookGroup() { Rollback(); }
+namespace kinhook::hooks {
+namespace {
+
+// The detour reaches its hook through the pointer that Add gave out. If the hook cannot be
+// removed, calls can still come in, so the object is given up instead of freed.
+template <typename Hook>
+void Discard(std::unique_ptr<Hook>& hook) {
+  Status removed;
+  if constexpr (std::is_same_v<Hook, IatHook>) {
+    removed = hook->Remove();
+  } else {
+    removed = hook->Remove(hook->installed() ? 5000 : 0);
+  }
+  if (!removed) (void)hook.release();
+}
+
+}  // namespace
+
+HookGroup::~HookGroup() {
+  for (auto it = iat_entries_.rbegin(); it != iat_entries_.rend(); ++it) Discard(it->hook);
+  for (auto it = mid_entries_.rbegin(); it != mid_entries_.rend(); ++it) Discard(it->hook);
+  for (auto it = inline_entries_.rbegin(); it != inline_entries_.rend(); ++it) Discard(it->hook);
+}
 
 HookGroup& HookGroup::AddPreimage(target::PreimageCheck check) {
   preimages_.push_back(std::move(check));
@@ -13,6 +35,7 @@ InlineHook* HookGroup::AddInline(const InlineHookConfig& config) {
   InlineEntry e;
   e.config = config;
   e.hook = std::make_unique<InlineHook>();
+  e.hook->SetTarget(config.target);
   InlineHook* ptr = e.hook.get();
   inline_entries_.push_back(std::move(e));
   return ptr;
@@ -52,7 +75,7 @@ Status HookGroup::Commit() {
 
   // Report the original code and Win32 error even if cleanup also fails.
   const auto fail = [this](Status cause) {
-    const Status cleanup = Rollback();
+    const Status cleanup = RemoveAll(5000, 0);
     cause.detail = "HookGroup '" + name_ + "' " + cause.detail;
     if (!cleanup) cause.detail += " (cleanup also failed: " + cleanup.detail + ")";
     return cause;
@@ -87,29 +110,32 @@ Status HookGroup::Commit() {
   return Status::Ok("HookGroup committed: " + name_);
 }
 
-Status HookGroup::Rollback(uint32_t drain_timeout_ms) {
+// Every hook is asked, also one that no longer counts as installed: its earlier removal may
+// have timed out. Remove returns Ok at once when there is nothing left to do.
+Status HookGroup::RemoveAll(uint32_t installed_timeout_ms, uint32_t pending_timeout_ms) {
+  const auto timeout = [&](const auto& hook) {
+    return hook.installed() ? installed_timeout_ms : pending_timeout_ms;
+  };
   Status first_err = Status::Ok();
   for (auto it = iat_entries_.rbegin(); it != iat_entries_.rend(); ++it) {
-    if (it->hook && it->hook->installed()) {
-      const Status st = it->hook->Remove();
-      if (!st && first_err.ok()) first_err = st;
-    }
+    const Status st = it->hook->Remove();
+    if (!st && first_err.ok()) first_err = st;
   }
   for (auto it = mid_entries_.rbegin(); it != mid_entries_.rend(); ++it) {
-    if (it->hook && it->hook->installed()) {
-      const Status st = it->hook->Remove(drain_timeout_ms);
-      if (!st && first_err.ok()) first_err = st;
-    }
+    const Status st = it->hook->Remove(timeout(*it->hook));
+    if (!st && first_err.ok()) first_err = st;
   }
   for (auto it = inline_entries_.rbegin(); it != inline_entries_.rend(); ++it) {
-    if (it->hook && it->hook->installed()) {
-      const Status st = it->hook->Remove(drain_timeout_ms);
-      if (!st && first_err.ok()) first_err = st;
-    }
+    const Status st = it->hook->Remove(timeout(*it->hook));
+    if (!st && first_err.ok()) first_err = st;
   }
   committed_ = false;
   if (!first_err) first_err.detail = "HookGroup '" + name_ + "' rollback: " + first_err.detail;
   return first_err;
+}
+
+Status HookGroup::Rollback(uint32_t drain_timeout_ms) {
+  return RemoveAll(drain_timeout_ms, drain_timeout_ms);
 }
 
 Status HookGroup::VerifyAllIntegrity() const {

@@ -47,8 +47,11 @@ class InlineHook {
   // retires/drains attached rundown, and releases trampoline storage.
   // If a later writer changed the patch, ForeignHookDetected leaves this
   // hook active. Keep it alive and retry after the later owner detaches.
+  // On Timeout the original bytes are back but a callback is still inside: call Remove again
+  // to finish. Until that returns Ok, Install refuses and the module must stay loaded.
   Status Remove(uint32_t drain_timeout_ms = 5000);
 
+  // False after a Timeout too. Only Remove returning Ok means that the removal is finished.
   bool installed() const noexcept;
   uintptr_t target() const noexcept;
   // Available from the first detour callback, including during Install.
@@ -60,6 +63,27 @@ class InlineHook {
     return reinterpret_cast<Fn>(trampoline());
   }
 
+  // One call through the detour. It converts to true while the hook is on. `original` is what
+  // to call either way: the trampoline, which Remove then keeps until `guard` is gone, or the
+  // target itself once its own bytes are back.
+  template <typename Fn>
+  struct Call {
+    lifecycle::CallbackRundown::Guard guard;
+    Fn original{nullptr};
+    bool admitted{false};
+    explicit operator bool() const noexcept { return admitted; }
+  };
+
+  // Call this first in the detour and use the result's `original` in either case. A thread
+  // that gets here after Remove would find Original() cleared or its trampoline freed.
+  // This hook object still has to exist, and so does the module with the detour.
+  template <typename Fn>
+  Call<Fn> Enter() noexcept {
+    Call<Fn> call;
+    call.original = reinterpret_cast<Fn>(EnterDetour(&call.guard, &call.admitted));
+    return call;
+  }
+
   const HookReceipt& Receipt() const noexcept;
   Status VerifyIntegrity() const;
 
@@ -67,6 +91,7 @@ class InlineHook {
   lifecycle::CallbackRundown& Rundown() noexcept;
 
  private:
+  friend class HookGroup;
   friend class MidHook;
 
   // Generated code between the patch and the trampoline. A thread that has left the
@@ -78,6 +103,10 @@ class InlineHook {
     const volatile long* in_flight{nullptr};
   };
 
+  // Lets Enter pass calls on to the target before the first Install.
+  void SetTarget(uintptr_t target);
+  uintptr_t EnterDetour(lifecycle::CallbackRundown::Guard* guard, bool* admitted) noexcept;
+  void Discard() noexcept;
   Status RemoveBehindStub(uint32_t drain_timeout_ms, const EntryStub& stub);
 
   struct Impl;

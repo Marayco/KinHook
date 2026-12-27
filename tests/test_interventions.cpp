@@ -320,6 +320,169 @@ void TestInputIsolationLease() {
   CHECK(!ctrl.IsInstalled());
 }
 
+hooks::InlineHook g_later_key_state;
+int g_later_key_state_calls = 0;
+SHORT WINAPI LaterKeyState(int vkey) {
+  ++g_later_key_state_calls;
+  return g_later_key_state.Original<SHORT(WINAPI*)(int)>()(vkey);
+}
+
+hooks::InlineHook g_later_set_cursor;
+int g_later_set_cursor_calls = 0;
+HCURSOR WINAPI LaterSetCursor(HCURSOR cursor) {
+  ++g_later_set_cursor_calls;
+  return g_later_set_cursor.Original<HCURSOR(WINAPI*)(HCURSOR)>()(cursor);
+}
+
+// Another tool hooks the same function after the lease, so Shutdown cannot take the lease's
+// hook out. Calls still come through it and must pass, and a later Shutdown finishes.
+template <typename Controller, typename Config>
+void CheckShutdownUnderLaterHook(Controller& ctrl, const char* function, hooks::InlineHook& later,
+                                 void* detour, bool (*call_is_suppressed)()) {
+  CHECK(ctrl.Install(Config{}).ok());
+  const OwnerToken lease = ctrl.Acquire(301, ScopeKind::Session, "left_over");
+  hooks::InlineHookConfig cfg;
+  cfg.name = function;
+  cfg.target = reinterpret_cast<uintptr_t>(GetProcAddress(GetModuleHandleW(L"user32.dll"), function));
+  cfg.detour = reinterpret_cast<uintptr_t>(detour);
+  cfg.foreign_policy = ForeignHookPolicy::ChainOver;
+  CHECK(later.Install(cfg).ok());
+
+  CHECK(ctrl.Shutdown(2000).code == StatusCode::ForeignHookDetected);
+  CHECK(!ctrl.IsInstalled());
+  CHECK(!call_is_suppressed());
+  CHECK(ctrl.Shutdown(2000).code == StatusCode::ForeignHookDetected);
+  CHECK(ctrl.Install(Config{}).code == StatusCode::ForeignHookDetected);
+
+  CHECK(later.Remove().ok());
+  CHECK(ctrl.Shutdown(2000).ok());
+  CHECK(ctrl.Hooks() == nullptr);
+  CHECK(ctrl.Release(lease));
+  CHECK(!call_is_suppressed());
+  CHECK(ctrl.Install(Config{}).ok());
+  CHECK(ctrl.Shutdown(2000).ok());
+}
+
+void TestLeaseShutdownUnderLaterHook() {
+  CheckShutdownUnderLaterHook<intervention::InputIsolationController,
+                              intervention::InputIsolationConfig>(
+      intervention::GlobalInputIsolation(), "GetAsyncKeyState", g_later_key_state,
+      reinterpret_cast<void*>(&LaterKeyState), [] {
+        auto& ctrl = intervention::GlobalInputIsolation();
+        const uint64_t before = ctrl.SnapshotStats().key_state_suppressed;
+        (void)GetAsyncKeyState(VK_SHIFT);
+        return ctrl.SnapshotStats().key_state_suppressed != before;
+      });
+  CHECK(g_later_key_state_calls == 1);
+  CheckShutdownUnderLaterHook<intervention::CursorLeaseController,
+                              intervention::CursorLeaseConfig>(
+      intervention::GlobalCursorLease(), "SetCursor", g_later_set_cursor,
+      reinterpret_cast<void*>(&LaterSetCursor), [] {
+        auto& ctrl = intervention::GlobalCursorLease();
+        const uint64_t before = ctrl.SnapshotStats().suppressed_calls;
+        (void)SetCursor(GetCursor());
+        return ctrl.SnapshotStats().suppressed_calls != before;
+      });
+  CHECK(g_later_set_cursor_calls == 1);
+}
+
+hooks::IatHook g_protect_hook;
+void (*g_late_call)() = nullptr;
+int g_late_calls = 0;
+
+BOOL WINAPI DetourProtect(LPVOID address, SIZE_T size, DWORD protect, PDWORD old) {
+  if (const auto late_call = g_late_call) {
+    g_late_call = nullptr;
+    late_call();
+    ++g_late_calls;
+  }
+  return g_protect_hook.Original<BOOL(WINAPI*)(LPVOID, SIZE_T, DWORD, PDWORD)>()(address, size,
+                                                                                protect, old);
+}
+
+uintptr_t g_late_detour = 0;
+
+// A call that was on its way into a detour when the lease was shut down arrives while the lease
+// is being installed again, before that function is hooked. It must reach the function.
+template <typename Controller, typename Config>
+void CheckLateCallDuringInstall(Controller& ctrl, const char* function, void (*late_call)()) {
+  CHECK(ctrl.Install(Config{}).ok());
+  const auto target =
+      reinterpret_cast<uintptr_t>(GetProcAddress(GetModuleHandleW(L"user32.dll"), function));
+  g_late_detour = 0;
+  for (const auto* receipt : ctrl.Hooks()->Receipts()) {
+    if (receipt->target == target) g_late_detour = receipt->detour;
+  }
+  CHECK(g_late_detour != 0);
+  CHECK(ctrl.Shutdown(2000).ok());
+  if (!g_late_detour) return;
+
+  hooks::IatHookConfig cfg;
+  cfg.import_dll = "kernel32.dll";
+  cfg.import_function = "VirtualProtect";
+  cfg.detour = reinterpret_cast<uintptr_t>(&DetourProtect);
+  CHECK(g_protect_hook.Install(cfg).ok());
+  g_late_calls = 0;
+  g_late_call = late_call;
+  CHECK(ctrl.Install(Config{}).ok());
+  CHECK(g_late_calls == 1);
+  CHECK(g_protect_hook.Remove().ok());
+  CHECK(ctrl.Shutdown(2000).ok());
+}
+
+void TestLateCallDuringLeaseInstall() {
+  CheckLateCallDuringInstall<intervention::InputIsolationController,
+                             intervention::InputIsolationConfig>(
+      intervention::GlobalInputIsolation(), "GetAsyncKeyState",
+      [] { reinterpret_cast<decltype(&GetAsyncKeyState)>(g_late_detour)(VK_SHIFT); });
+  CheckLateCallDuringInstall<intervention::CursorLeaseController,
+                             intervention::CursorLeaseConfig>(
+      intervention::GlobalCursorLease(), "SetCursor",
+      [] { reinterpret_cast<decltype(&SetCursor)>(g_late_detour)(GetCursor()); });
+}
+
+hooks::InlineHook g_earlier_cursor;
+bool g_shutdown_next = false;
+StatusCode g_shutdown_inside = StatusCode::Ok;
+
+template <typename Result, typename Arg>
+Result WINAPI EarlierCursorCall(Arg arg) {
+  if (g_shutdown_next) {
+    g_shutdown_next = false;
+    g_shutdown_inside = intervention::GlobalCursorLease().Shutdown(30).code;
+  }
+  return g_earlier_cursor.Original<Result(WINAPI*)(Arg)>()(arg);
+}
+
+// The lease calls the original cursor functions itself. A Shutdown that comes in the middle of
+// such a call has to wait for it, like for a call from outside.
+void CheckShutdownInsideOwnCall(const char* function, void* earlier) {
+  hooks::InlineHookConfig cfg;
+  cfg.name = function;
+  const HMODULE user32 = GetModuleHandleW(L"user32.dll");
+  cfg.target = reinterpret_cast<uintptr_t>(GetProcAddress(user32, function));
+  cfg.detour = reinterpret_cast<uintptr_t>(earlier);
+  cfg.foreign_policy = ForeignHookPolicy::ChainOver;
+  CHECK(g_earlier_cursor.Install(cfg).ok());
+  auto& ctrl = intervention::GlobalCursorLease();
+  CHECK(ctrl.Install({}).ok());
+  g_shutdown_inside = StatusCode::Ok;
+  g_shutdown_next = true;
+  ctrl.SyncOnWindowThread(true, nullptr);
+  CHECK(g_shutdown_inside == StatusCode::Timeout);
+  CHECK(ctrl.Shutdown(2000).ok());
+  ctrl.SyncOnWindowThread(false, nullptr);
+  CHECK(g_earlier_cursor.Remove().ok());
+}
+
+void TestCursorShutdownInsideOwnCall() {
+  CheckShutdownInsideOwnCall("ClipCursor",
+                             reinterpret_cast<void*>(&EarlierCursorCall<BOOL, const RECT*>));
+  CheckShutdownInsideOwnCall("ShowCursor", reinterpret_cast<void*>(&EarlierCursorCall<int, BOOL>));
+  CheckShutdownInsideOwnCall("SetCursor",
+                             reinterpret_cast<void*>(&EarlierCursorCall<HCURSOR, HCURSOR>));
+}
+
 void TestCursorLease() {
   HMODULE u32 = LoadLibraryW(L"user32.dll");
   CHECK(u32 != nullptr);
@@ -387,6 +550,9 @@ int main() {
   TestSafeMemoryAndProvenance();
   TestInputIsolationLease();
   TestCursorLease();
+  TestLeaseShutdownUnderLaterHook();
+  TestLateCallDuringLeaseInstall();
+  TestCursorShutdownInsideOwnCall();
   std::printf("test_interventions: %d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

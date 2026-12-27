@@ -7,6 +7,7 @@
 #include <tlhelp32.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstring>
 #include <limits>
@@ -15,6 +16,7 @@
 #include "Zydis.h"
 #include "kinhook/core/memory.hpp"
 #include "kinhook/core/provenance.hpp"
+#include "patch_lock.hpp"
 
 namespace kinhook::hooks {
 namespace {
@@ -227,10 +229,14 @@ struct RelocationPlan {
   std::vector<std::pair<uintptr_t, uintptr_t>> ip_map;
 };
 
-// Decodes and relocates instructions starting at `target` for at least `min_bytes`
-// into a trampoline positioned at `trampoline_base`.
-Status BuildRelocatedTrampoline(uintptr_t target, uintptr_t trampoline_base,
-                                size_t min_bytes, RelocationPlan* plan) {
+// Enough for the longest displaced span: 13 bytes and one more instruction of 15.
+using TargetBytes = std::array<uint8_t, 64>;
+
+// Decodes and relocates the instructions in `src_buf`, a copy of the bytes at `target`, for
+// at least `min_bytes` into a trampoline positioned at `trampoline_base`.
+Status BuildRelocatedTrampoline(uintptr_t target, const TargetBytes& src_buf,
+                                uintptr_t trampoline_base, size_t min_bytes,
+                                RelocationPlan* plan) {
   if (!plan) return Status::Error(StatusCode::InvalidArgument, "Null relocation plan");
   *plan = RelocationPlan{};
 
@@ -241,12 +247,6 @@ Status BuildRelocatedTrampoline(uintptr_t target, uintptr_t trampoline_base,
   ZydisDecoderInit(&decoder, ZYDIS_MACHINE_MODE_LEGACY_32, ZYDIS_STACK_WIDTH_32);
 #endif
 
-  uint8_t src_buf[64]{};
-  if (!memory::ReadSafe(target, src_buf, sizeof(src_buf))) {
-    return Status::Error(StatusCode::PreimageMismatch,
-                         "Cannot read target instructions at " + HexAddress(target));
-  }
-
   struct DecodedItem {
     size_t offset{0};
     ZydisDecodedInstruction instr{};
@@ -255,14 +255,14 @@ Status BuildRelocatedTrampoline(uintptr_t target, uintptr_t trampoline_base,
   std::vector<DecodedItem> items;
   size_t offset = 0;
   while (offset < min_bytes) {
-    if (offset >= sizeof(src_buf)) {
+    if (offset >= src_buf.size()) {
       return Status::Error(StatusCode::UnsupportedRelocation,
                            "Stolen prologue exceeds decode buffer");
     }
     DecodedItem item;
     item.offset = offset;
-    if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(&decoder, src_buf + offset,
-                                             sizeof(src_buf) - offset, &item.instr,
+    if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(&decoder, src_buf.data() + offset,
+                                             src_buf.size() - offset, &item.instr,
                                              item.operands))) {
       return Status::Error(StatusCode::UnsupportedRelocation,
                            "Zydis failed to decode instruction at " +
@@ -289,7 +289,7 @@ Status BuildRelocatedTrampoline(uintptr_t target, uintptr_t trampoline_base,
                          "Displaced instructions must fit in one executable memory region");
   }
   plan->stolen_bytes = offset;
-  plan->original_bytes.assign(src_buf, src_buf + offset);
+  plan->original_bytes.assign(src_buf.begin(), src_buf.begin() + offset);
 
   // Fail closed if any stolen direct branch targets the interior of the stolen span.
   for (const auto& item : items) {
@@ -317,7 +317,7 @@ Status BuildRelocatedTrampoline(uintptr_t target, uintptr_t trampoline_base,
     const uintptr_t dst_ip = trampoline_base + plan->trampoline_code.size();
     plan->ip_map.push_back({src_ip, dst_ip});
 
-    const uint8_t* raw = src_buf + item.offset;
+    const uint8_t* raw = src_buf.data() + item.offset;
     const size_t len = item.instr.length;
 
     if (item.instr.mnemonic == ZYDIS_MNEMONIC_LOOP ||
@@ -492,23 +492,39 @@ Status BuildRelocatedTrampoline(uintptr_t target, uintptr_t trampoline_base,
 
 struct InlineHook::Impl {
   std::atomic<uintptr_t> original{0};
+  std::atomic<uintptr_t> target{0};
   bool installed{false};
   void* alloc_page{nullptr};
   size_t alloc_size{0};
   HookReceipt receipt;
   lifecycle::CallbackRundown rundown;
+  // Open while the patch is in. It counts the calls that `rundown` refuses and that still need
+  // the trampoline: the hook was installed again a moment ago, or the owner closed `rundown`.
+  lifecycle::CallbackRundown refused;
   bool suspend_threads{true};
+
+  Impl() { refused.BeginRetire(); }
+  Status RestoreTarget();
 };
 
 InlineHook::InlineHook() = default;
 
-InlineHook::~InlineHook() { Remove(); }
+InlineHook::~InlineHook() { Discard(); }
+
+void InlineHook::Discard() noexcept {
+  if (!impl_) return;
+  // A removal that has timed out before had its wait.
+  Remove(impl_->installed ? 5000 : 0);
+  // If the page is still held, so is the rundown in Impl: a callback that is inside leaves
+  // through both. Give up the memory instead of freeing it under the thread.
+  if (impl_->alloc_page) (void)impl_.release();
+}
 
 InlineHook::InlineHook(InlineHook&& other) noexcept : impl_(std::move(other.impl_)) {}
 
 InlineHook& InlineHook::operator=(InlineHook&& other) noexcept {
   if (this != &other) {
-    Remove();
+    Discard();
     impl_ = std::move(other.impl_);
   }
   return *this;
@@ -518,6 +534,8 @@ Status InlineHook::Install(const InlineHookConfig& config) {
   if (impl_ && impl_->installed) {
     return Status::Error(StatusCode::AlreadyHooked, "InlineHook already installed: " + config.name);
   }
+  // Finish a removal that timed out, if its callbacks have left by now.
+  if (const Status removed = Remove(0); !removed) return removed;
   if (!config.target || !config.detour) {
     return Status::Error(StatusCode::InvalidArgument, "Target and detour must be non-null");
   }
@@ -525,6 +543,11 @@ Status InlineHook::Install(const InlineHookConfig& config) {
     return Status::Error(StatusCode::MemoryProtectionFailed,
                          "Target address is not executable: " + HexAddress(config.target));
   }
+
+  // Read once, before any check. What the checks saw, what is decoded and what stands there
+  // when the patch is written are all held against this copy.
+  TargetBytes before{};
+  const bool readable = memory::ReadSafe(config.target, before.data(), before.size());
 
   if (!config.preimages.empty()) {
     const Status pre = target::VerifyPreimages(config.preimages);
@@ -551,6 +574,11 @@ Status InlineHook::Install(const InlineHookConfig& config) {
     }
   }
 
+  if (!readable) {
+    return Status::Error(StatusCode::PreimageMismatch,
+                         "Cannot read target instructions at " + HexAddress(config.target));
+  }
+
   constexpr size_t kPageAlloc = 4096;
   void* page = AllocExecutableNear(config.target, kPageAlloc);
   bool far_patch = false;
@@ -570,7 +598,8 @@ Status InlineHook::Install(const InlineHookConfig& config) {
   const auto tramp_base = reinterpret_cast<uintptr_t>(page);
   RelocationPlan plan;
   const size_t patch_size = far_patch ? kFarPatchSize : kPatchSize;
-  const Status reloc = BuildRelocatedTrampoline(config.target, tramp_base, patch_size, &plan);
+  const Status reloc =
+      BuildRelocatedTrampoline(config.target, before, tramp_base, patch_size, &plan);
   if (!reloc) {
     VirtualFree(page, 0, MEM_RELEASE);
     return reloc;
@@ -624,8 +653,8 @@ Status InlineHook::Install(const InlineHookConfig& config) {
   receipt.last_status = success;
 
   if (!impl_) impl_ = std::make_unique<Impl>();
-  impl_->rundown.Reset();
   // Switch page protection, suspend threads, fix IPs, write patch, flush icache.
+  PatchLock lock;
   DWORD old_protect = 0;
   if (!VirtualProtect(reinterpret_cast<void*>(config.target), plan.stolen_bytes,
                       PAGE_EXECUTE_READWRITE, &old_protect)) {
@@ -644,22 +673,43 @@ Status InlineHook::Install(const InlineHookConfig& config) {
   std::vector<SuspendedThread> suspended;
   if (config.suspend_threads) suspended = SuspendOtherThreads();
 
-  // A detour can run before Install returns. Publish the callable original
-  // before routing any caller into the detour, independently of receipt creation.
-  FlushInstructionCache(GetCurrentProcess(), page, kPageAlloc);
-  impl_->original.store(tramp_base, std::memory_order_release);
-  std::memcpy(reinterpret_cast<void*>(config.target), patch_bytes.data(), patch_bytes.size());
-  FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<void*>(config.target),
-                        patch_bytes.size());
-
-  if (config.suspend_threads) {
+  // Another tool may have patched the target since it was read. The trampoline would then
+  // hold the wrong instructions, and Remove would write stale bytes back.
+  const auto& original_bytes = impl_->receipt.original_bytes;
+  const bool unchanged = std::memcmp(reinterpret_cast<const void*>(config.target),
+                                     original_bytes.data(), original_bytes.size()) == 0;
+  if (unchanged) {
+    // A detour can run before Install returns. Publish the callable original
+    // before routing any caller into the detour, independently of receipt creation.
+    FlushInstructionCache(GetCurrentProcess(), page, kPageAlloc);
+    // Admission opens after it, for a thread that is still in the detour from last time.
+    impl_->original.store(tramp_base, std::memory_order_release);
+    impl_->target.store(config.target, std::memory_order_release);
+    impl_->refused.Reset();
+    impl_->rundown.Reset();
+    std::memcpy(reinterpret_cast<void*>(config.target), patch_bytes.data(), patch_bytes.size());
+    FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<void*>(config.target),
+                          patch_bytes.size());
     FixupSuspendedThreadIps(suspended, config.target, config.target + plan.stolen_bytes,
                             plan.ip_map);
-    ResumeAndCloseThreads(suspended);
   }
+  ResumeAndCloseThreads(suspended);
 
   DWORD ignored = 0;
   VirtualProtect(reinterpret_cast<void*>(config.target), plan.stolen_bytes, old_protect, &ignored);
+
+  if (!unchanged) {
+    impl_->installed = false;
+    impl_->alloc_page = nullptr;
+    impl_->alloc_size = 0;
+    VirtualFree(page, 0, MEM_RELEASE);
+    const Status changed =
+        Status::Error(StatusCode::PreimageMismatch,
+                      "Target changed while the hook was being installed: " + impl_->receipt.name);
+    impl_->receipt = HookReceipt{};
+    impl_->receipt.last_status = changed;
+    return changed;
+  }
 
   return success;
 }
@@ -668,40 +718,49 @@ Status InlineHook::Remove(uint32_t drain_timeout_ms) {
   return RemoveBehindStub(drain_timeout_ms, EntryStub{});
 }
 
-Status InlineHook::RemoveBehindStub(uint32_t drain_timeout_ms, const EntryStub& stub) {
-  if (!impl_ || !impl_->installed) return Status::Ok();
+// Puts the original bytes back while they are still covered by this hook's own patch, and
+// closes admission to the detour. The trampoline stays for the calls that are inside.
+Status InlineHook::Impl::RestoreTarget() {
+  auto& r = receipt;
+  bool owned = false;
+  {
+    PatchLock lock;  // Released before the drain, which waits for other threads.
+    if (!CanPatchSpan(r.target, r.original_bytes.size())) {
+      r.last_status = Status::Error(StatusCode::MemoryProtectionFailed,
+                                    "Cannot safely restore target protection for " + r.name);
+      return r.last_status;
+    }
+    DWORD old_protect = 0;
+    if (!VirtualProtect(reinterpret_cast<void*>(r.target), r.original_bytes.size(),
+                        PAGE_EXECUTE_READWRITE, &old_protect)) {
+      return Status::Error(StatusCode::MemoryProtectionFailed,
+                           "VirtualProtect failed during hook removal", GetLastError());
+    }
 
-  auto& r = impl_->receipt;
-  if (!CanPatchSpan(r.target, r.original_bytes.size())) {
-    r.last_status = Status::Error(StatusCode::MemoryProtectionFailed,
-                                  "Cannot safely restore target protection for " + r.name);
-    return r.last_status;
+    std::vector<SuspendedThread> suspended;
+    if (suspend_threads) suspended = SuspendOtherThreads();
+
+    // A newer detour may still forward to us. Compare under the same suspension
+    // as the write, without allocating or closing admission on a conflict.
+    owned = std::memcmp(reinterpret_cast<const void*>(r.target), r.patched_bytes.data(),
+                        r.patched_bytes.size()) == 0;
+    if (owned) {
+      std::memcpy(reinterpret_cast<void*>(r.target), r.original_bytes.data(),
+                  r.original_bytes.size());
+      FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<void*>(r.target),
+                            r.original_bytes.size());
+      // After the bytes, also for a hook that does not stop the threads: a call that both
+      // refuse goes to the target.
+      rundown.BeginRetire();
+      refused.BeginRetire();
+    }
+
+    if (suspend_threads) ResumeAndCloseThreads(suspended);
+
+    DWORD ignored = 0;
+    VirtualProtect(reinterpret_cast<void*>(r.target), r.original_bytes.size(), old_protect,
+                   &ignored);
   }
-  DWORD old_protect = 0;
-  if (!VirtualProtect(reinterpret_cast<void*>(r.target), r.original_bytes.size(),
-                      PAGE_EXECUTE_READWRITE, &old_protect)) {
-    return Status::Error(StatusCode::MemoryProtectionFailed,
-                         "VirtualProtect failed during hook removal", GetLastError());
-  }
-
-  std::vector<SuspendedThread> suspended;
-  if (impl_->suspend_threads) suspended = SuspendOtherThreads();
-
-  // A newer detour may still forward to us. Compare under the same suspension
-  // as the write, without allocating or closing admission on a conflict.
-  const bool owned = std::memcmp(reinterpret_cast<const void*>(r.target),
-                                 r.patched_bytes.data(), r.patched_bytes.size()) == 0;
-  if (owned) {
-    impl_->rundown.BeginRetire();
-    std::memcpy(reinterpret_cast<void*>(r.target), r.original_bytes.data(), r.original_bytes.size());
-    FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<void*>(r.target),
-                          r.original_bytes.size());
-  }
-
-  if (impl_->suspend_threads) ResumeAndCloseThreads(suspended);
-
-  DWORD ignored = 0;
-  VirtualProtect(reinterpret_cast<void*>(r.target), r.original_bytes.size(), old_protect, &ignored);
 
   if (!owned) {
     r.last_status = Status::Error(StatusCode::ForeignHookDetected,
@@ -709,10 +768,23 @@ Status InlineHook::RemoveBehindStub(uint32_t drain_timeout_ms, const EntryStub& 
     return r.last_status;
   }
   r.active = false;
-  impl_->installed = false;
+  installed = false;
+  return Status::Ok();
+}
+
+Status InlineHook::RemoveBehindStub(uint32_t drain_timeout_ms, const EntryStub& stub) {
+  if (!impl_ || (!impl_->installed && !impl_->alloc_page)) return Status::Ok();
+
+  auto& r = impl_->receipt;
+  // An earlier Remove may have put the bytes back and timed out after that. This one then
+  // only finishes it.
+  if (impl_->installed) {
+    if (const Status restored = impl_->RestoreTarget(); !restored) return restored;
+  }
 
   // Drain in-flight callbacks before freeing trampoline memory.
-  const bool drained = impl_->rundown.WaitUntilDrained(drain_timeout_ms);
+  const bool drained = impl_->rundown.WaitUntilDrained(drain_timeout_ms) &&
+                       impl_->refused.WaitUntilDrained(drain_timeout_ms);
   if (!drained) {
     // Keep trampoline allocated to prevent UAF if a callback is still stuck!
     r.last_status = Status::Error(StatusCode::Timeout,
@@ -755,27 +827,30 @@ bool WaitUntilIdle(uintptr_t first_start, uintptr_t first_end, uintptr_t second_
       if (GetTickCount64() >= deadline) return false;
       Sleep(1);
     }
-    auto suspended = SuspendOtherThreads();
     bool any_inside = false;
-    for (const auto& t : suspended) {
-      CONTEXT ctx{};
-      ctx.ContextFlags = CONTEXT_CONTROL;
-      if (GetThreadContext(t.handle, &ctx)) {
+    {
+      PatchLock lock;
+      auto suspended = SuspendOtherThreads();
+      for (const auto& t : suspended) {
+        CONTEXT ctx{};
+        ctx.ContextFlags = CONTEXT_CONTROL;
+        if (GetThreadContext(t.handle, &ctx)) {
 #if defined(_M_X64) || defined(__x86_64__)
-        const uintptr_t ip = ctx.Rip;
+          const uintptr_t ip = ctx.Rip;
 #else
-        const uintptr_t ip = ctx.Eip;
+          const uintptr_t ip = ctx.Eip;
 #endif
-        if ((ip >= first_start && ip < first_end) || (ip >= second_start && ip < second_end)) {
-          any_inside = true;
-          break;
+          if ((ip >= first_start && ip < first_end) || (ip >= second_start && ip < second_end)) {
+            any_inside = true;
+            break;
+          }
         }
       }
+      // GetThreadContext returns only once its thread has stopped, so the counter is
+      // read last.
+      if (in_flight && *in_flight != 0) any_inside = true;
+      ResumeAndCloseThreads(suspended);
     }
-    // GetThreadContext returns only once its thread has stopped, so the counter is
-    // read last.
-    if (in_flight && *in_flight != 0) any_inside = true;
-    ResumeAndCloseThreads(suspended);
     if (!any_inside) return true;
     if (GetTickCount64() >= deadline) return false;
     Sleep(1);
@@ -786,6 +861,24 @@ bool InlineHook::installed() const noexcept { return impl_ && impl_->installed; 
 uintptr_t InlineHook::target() const noexcept { return impl_ ? impl_->receipt.target : 0; }
 uintptr_t InlineHook::trampoline() const noexcept {
   return impl_ ? impl_->original.load(std::memory_order_acquire) : 0;
+}
+
+void InlineHook::SetTarget(uintptr_t target) {
+  if (!impl_) impl_ = std::make_unique<Impl>();
+  impl_->target.store(target, std::memory_order_release);
+  impl_->rundown.BeginRetire();
+}
+
+// The trampoline is only given out with a guard, taken before the address is read, so Remove
+// cannot free it. The target needs none. If the hook was installed again meanwhile, the target
+// leads back to the detour and that call counts.
+uintptr_t InlineHook::EnterDetour(lifecycle::CallbackRundown::Guard* guard,
+                                  bool* admitted) noexcept {
+  if (!impl_) return 0;
+  *guard = impl_->rundown.TryEnter();
+  *admitted = guard->engaged();
+  if (!*admitted) *guard = impl_->refused.TryEnter();
+  return (*guard ? impl_->original : impl_->target).load(std::memory_order_acquire);
 }
 
 const HookReceipt& InlineHook::Receipt() const noexcept {

@@ -34,6 +34,9 @@ class HookGroup {
   Status Commit();
   // If removal conflicts, keep the group alive and retry Rollback after the
   // newer owner detaches. committed() alone does not prove every hook is gone.
+  // After Timeout a call is still inside an inline or mid hook: try again until this returns
+  // Ok. Ok means that the counted calls of those hooks have left. Import hooks do not wait for
+  // their callers.
   Status Rollback(uint32_t drain_timeout_ms = 5000);
 
   bool committed() const noexcept { return committed_; }
@@ -54,6 +57,9 @@ class HookGroup {
     IatHookConfig config;
     std::unique_ptr<IatHook> hook;
   };
+
+  // Pending: a hook whose earlier removal timed out.
+  Status RemoveAll(uint32_t installed_timeout_ms, uint32_t pending_timeout_ms);
 
   std::string name_;
   bool committed_{false};

@@ -27,10 +27,9 @@ int TargetAdd(int a, int b);  // the function you want to hook
 hooks::InlineHook g_hook;
 
 int DetourAdd(int a, int b) {
-  auto original = g_hook.Original<decltype(&TargetAdd)>();
-  auto guard = g_hook.Rundown().TryEnter();  // lets Remove() wait for callers in here
-  if (!guard) return original(a, b);
-  return original(a, b) + 100;
+  auto call = g_hook.Enter<decltype(&TargetAdd)>();  // lets Remove() wait for callers in here
+  if (!call) return call.original(a, b);             // the hook has just been removed
+  return call.original(a, b) + 100;
 }
 
 bool InstallAddHook() {
@@ -87,8 +86,8 @@ This builds `kinhook.lib` for x64 and x86 and runs the three test programs on ea
 <summary>What the tests cover</summary>
 
 - `test_handoff_lease` (42 checks on x64 and x86): competing owners, all six schedules of engine writes during a handoff plus two negative controls, release ordering, release from inside a callback, stale generations and restore faults.
-- `test_hooks_native` (192 checks on x64, 115 on x86): chained inline and IAT removal in both orders, prefixed branches, mixed page protection, named group failures, live detours with RIP-relative relocation and `jmp [rip]` thunks, x64 detours when all nearby memory is reserved, far patches, foreign-hook detection, mid-function register preservation under hot attach and remove, shadow vtables, `FindVTablesBySlot`, a live `dinput8` vtable hook, group rollback and retry, and 8-thread rundown.
-- `test_interventions` (113 checks on x64 and x86): demand leases including two threads crossing at once, observation channels, sample barriers, call scopes, safe-point queues, batched safe reads, module lookups, and live input and cursor leases on `user32`.
+- `test_hooks_native` (345 checks on x64, 268 on x86): chained inline and IAT removal in both orders, prefixed branches, mixed page protection, named group failures, live detours with RIP-relative relocation and `jmp [rip]` thunks, x64 detours when all nearby memory is reserved, far patches, foreign-hook detection, mid-function register preservation under hot attach and remove, shadow vtables, `FindVTablesBySlot`, a live `dinput8` vtable hook, group rollback and retry, 8-thread rundown, patches from two threads in one page, targets that change during an install, calls that arrive during or outlast a removal, and a removal at process exit.
+- `test_interventions` (174 checks on x64 and x86): demand leases including two threads crossing at once, observation channels, sample barriers, call scopes, safe-point queues, batched safe reads, module lookups, and live input and cursor leases on `user32`, also with another hook on top.
 
 </details>
 
@@ -97,7 +96,9 @@ This builds `kinhook.lib` for x64 and x86 and runs the three test programs on ea
 
 **x64 targets with no free memory nearby.** Inline and mid-function hooks use a five-byte jump by default. If no page can be found within reach, `Install` returns `AllocationFailed`. Setting `allow_far_patch = true` allows a 14-byte absolute jump in that case only (it does nothing on x86). Only turn it on after checking that all the displaced bytes belong to the target and nothing jumps into the middle of them, and cover them with a preimage check. The far patch refuses early returns, calls whose return address would land inside the patch, and RIP-relative references the trampoline cannot reach. Either patch size needs the whole displaced span inside one executable memory region.
 
-**Removing hooks another tool also hooked.** Remove hooks in reverse order of installation. If another tool has since replaced the bytes or import slot, `Remove()` returns `ForeignHookDetected` and leaves your hook in place. Keep the hook object, its callbacks and your module alive until the other tool detaches, then try again. Check the result before you destroy the hook or unload. Import slots are swapped atomically; inline and mid-function hooks compare bytes while threads are suspended (if enabled), so serialize your own changes to the same target.
+**Removing hooks another tool also hooked.** Remove hooks in reverse order of installation. If another tool has since replaced the bytes or import slot, `Remove()` returns `ForeignHookDetected` and leaves your hook in place. Keep the hook object, its callbacks and your module alive until the other tool detaches, then try again. If a callback of an inline or mid-function hook is still inside when the wait ends, `Remove()` returns `Timeout` with the original bytes already back; call it again until it returns `Ok`. Check the result before you destroy the hook or unload. Even after `Ok` a thread can still be on the first or last instructions of an inline detour, where nothing can count it, and import hooks do not wait for their callers at all, so give them a moment or keep the hook object and the module loaded. Import slots are swapped atomically; inline and mid-function hooks compare bytes while threads are suspended (if enabled).
+
+**Several threads.** Different hooks can be installed and removed from several threads at once; the patches wait for each other, also when they share a page. One hook object is still for one thread at a time. A tool that patches the same page through its own code, or through its own copy of KinHook, does not take part in this.
 
 **Group failures.** `HookGroup::Commit()` reports the group, hook kind and name of the hook that failed (unnamed hooks get a 1-based position). If the rollback also fails, both errors are reported. Check `Rollback()` before releasing the group, since a failed rollback can leave hooks installed.
 

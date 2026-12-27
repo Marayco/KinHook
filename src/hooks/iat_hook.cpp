@@ -7,6 +7,8 @@
 
 #include <cstring>
 
+#include "patch_lock.hpp"
+
 namespace kinhook::hooks {
 namespace {
 
@@ -53,12 +55,12 @@ IatHook::~IatHook() { Remove(); }
 IatHook::IatHook(IatHook&& other) noexcept
     : installed_(other.installed_),
       slot_address_(other.slot_address_),
-      original_(other.original_),
+      original_(other.original()),
       previous_slot_value_(other.previous_slot_value_),
       receipt_(std::move(other.receipt_)) {
   other.installed_ = false;
   other.slot_address_ = 0;
-  other.original_ = 0;
+  other.original_.store(0, std::memory_order_release);
   other.previous_slot_value_ = 0;
 }
 
@@ -67,12 +69,12 @@ IatHook& IatHook::operator=(IatHook&& other) noexcept {
     Remove();
     installed_ = other.installed_;
     slot_address_ = other.slot_address_;
-    original_ = other.original_;
+    original_.store(other.original(), std::memory_order_release);
     previous_slot_value_ = other.previous_slot_value_;
     receipt_ = std::move(other.receipt_);
     other.installed_ = false;
     other.slot_address_ = 0;
-    other.original_ = 0;
+    other.original_.store(0, std::memory_order_release);
     other.previous_slot_value_ = 0;
   }
   return *this;
@@ -93,28 +95,36 @@ Status IatHook::Install(const IatHookConfig& config) {
                              config.import_function);
   }
 
+  uintptr_t real_export = 0;
+  if (config.resolve_real_export_on_handoff) {
+    if (HMODULE dll = GetModuleHandleA(config.import_dll.c_str())) {
+      real_export =
+          reinterpret_cast<uintptr_t>(GetProcAddress(dll, config.import_function.c_str()));
+    }
+  }
+
+  PatchLock lock;
   DWORD old_protect = 0;
   if (!VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &old_protect)) {
     return Status::Error(StatusCode::MemoryProtectionFailed,
                          "VirtualProtect failed on IAT slot", GetLastError());
   }
 
-  void* current_val = InterlockedCompareExchangePointer(slot, nullptr, nullptr);
-  void* prev = InterlockedExchangePointer(slot, reinterpret_cast<void*>(config.detour));
+  // The detour can run as soon as the slot holds it, so the original is stored first. If
+  // the slot changes in between, take the new value and try again.
+  void* previous = InterlockedCompareExchangePointer(slot, nullptr, nullptr);
+  for (;;) {
+    original_.store(real_export ? real_export : reinterpret_cast<uintptr_t>(previous),
+                    std::memory_order_release);
+    void* observed = InterlockedCompareExchangePointer(
+        slot, reinterpret_cast<void*>(config.detour), previous);
+    if (observed == previous) break;
+    previous = observed;
+  }
   DWORD ignored = 0;
   VirtualProtect(slot, sizeof(void*), old_protect, &ignored);
 
-  previous_slot_value_ = reinterpret_cast<uintptr_t>(prev ? prev : current_val);
-  original_ = previous_slot_value_;
-
-  if (config.resolve_real_export_on_handoff) {
-    HMODULE dll = GetModuleHandleA(config.import_dll.c_str());
-    if (dll) {
-      FARPROC real_proc = GetProcAddress(dll, config.import_function.c_str());
-      if (real_proc) original_ = reinterpret_cast<uintptr_t>(real_proc);
-    }
-  }
-
+  previous_slot_value_ = reinterpret_cast<uintptr_t>(previous);
   slot_address_ = reinterpret_cast<uintptr_t>(slot);
   installed_ = true;
 
@@ -126,7 +136,7 @@ Status IatHook::Install(const IatHookConfig& config) {
   receipt_.owner = config.owner;
   receipt_.target = slot_address_;
   receipt_.detour = config.detour;
-  receipt_.trampoline = original_;
+  receipt_.trampoline = original();
   receipt_.sealed = true;
   receipt_.active = true;
   receipt_.last_status = Status::Ok("IAT hook installed");
@@ -136,6 +146,7 @@ Status IatHook::Install(const IatHookConfig& config) {
 Status IatHook::Remove() {
   if (!installed_ || !slot_address_) return Status::Ok();
   auto** slot = reinterpret_cast<void**>(slot_address_);
+  PatchLock lock;
   DWORD old_protect = 0;
   if (!VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &old_protect)) {
     return Status::Error(StatusCode::MemoryProtectionFailed,

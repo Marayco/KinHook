@@ -30,6 +30,7 @@ thread_local int t_cursor_bypass = 0;
 
 std::mutex g_cursor_mutex;
 std::unique_ptr<hooks::HookGroup> g_group;
+std::unique_ptr<hooks::HookGroup> g_removed_group;
 DemandRegistry g_demand("editor_cursor");
 
 std::atomic<bool> g_installed{false};
@@ -84,6 +85,8 @@ bool AddrInList(const AtomicRange* spans, const std::atomic<size_t>& count_atom,
 }
 
 bool ShouldSuppressCaller(void* ret_addr) noexcept {
+  // After a Shutdown that could not take the hooks out, every call passes.
+  if (!g_installed.load(std::memory_order_acquire)) return false;
   if (!g_demand.IsDemanded() || t_cursor_bypass > 0 || !ret_addr) return false;
   const auto addr = reinterpret_cast<uintptr_t>(ret_addr);
   if (AddrInList(g_exempt_spans, g_exempt_count, addr)) return false;
@@ -93,48 +96,44 @@ bool ShouldSuppressCaller(void* ret_addr) noexcept {
 }
 
 BOOL WINAPI DetourSetCursorPos(int x, int y) {
-  auto orig = g_set_cursor_pos->Original<SetCursorPosFn>();
-  auto r = g_set_cursor_pos->Rundown().TryEnter();
+  auto call = g_set_cursor_pos->Enter<SetCursorPosFn>();
   lifecycle::ReentrancyGuard<CursorReentrancyTag> guard;
-  if (r && guard && ShouldSuppressCaller(_ReturnAddress())) {
+  if (call && guard && ShouldSuppressCaller(_ReturnAddress())) {
     g_suppressed_calls.fetch_add(1, std::memory_order_relaxed);
     return TRUE;
   }
-  return orig(x, y);
+  return call.original(x, y);
 }
 
 BOOL WINAPI DetourClipCursor(const RECT* rect) {
-  auto orig = g_clip_cursor->Original<ClipCursorFn>();
-  auto r = g_clip_cursor->Rundown().TryEnter();
+  auto call = g_clip_cursor->Enter<ClipCursorFn>();
   lifecycle::ReentrancyGuard<CursorReentrancyTag> guard;
-  if (r && guard && rect && ShouldSuppressCaller(_ReturnAddress())) {
+  if (call && guard && rect && ShouldSuppressCaller(_ReturnAddress())) {
     g_suppressed_calls.fetch_add(1, std::memory_order_relaxed);
     return TRUE;
   }
-  return orig(rect);
+  return call.original(rect);
 }
 
 HCURSOR WINAPI DetourSetCursor(HCURSOR h) {
-  auto orig = g_set_cursor->Original<SetCursorFn>();
-  auto r = g_set_cursor->Rundown().TryEnter();
+  auto call = g_set_cursor->Enter<SetCursorFn>();
   lifecycle::ReentrancyGuard<CursorReentrancyTag> guard;
-  if (r && guard && ShouldSuppressCaller(_ReturnAddress())) {
+  if (call && guard && ShouldSuppressCaller(_ReturnAddress())) {
     g_suppressed_calls.fetch_add(1, std::memory_order_relaxed);
     return GetCursor();
   }
-  return orig(h);
+  return call.original(h);
 }
 
 int WINAPI DetourShowCursor(BOOL show) {
-  auto orig = g_show_cursor->Original<ShowCursorFn>();
-  auto r = g_show_cursor->Rundown().TryEnter();
+  auto call = g_show_cursor->Enter<ShowCursorFn>();
   lifecycle::ReentrancyGuard<CursorReentrancyTag> guard;
-  if (r && guard && ShouldSuppressCaller(_ReturnAddress())) {
+  if (call && guard && ShouldSuppressCaller(_ReturnAddress())) {
     g_suppressed_calls.fetch_add(1, std::memory_order_relaxed);
     // Return terminating sign so game hide/show loops never spin forever.
     return show ? 0 : -1;
   }
-  return orig(show);
+  return call.original(show);
 }
 
 HCURSOR ResolveCursorHandle(void* preferred_hcursor) noexcept {
@@ -143,26 +142,38 @@ HCURSOR ResolveCursorHandle(void* preferred_hcursor) noexcept {
 }
 
 int CallOrigShowCursor(BOOL show) noexcept {
-  if (g_show_cursor && g_show_cursor->installed()) {
-    return g_show_cursor->Original<ShowCursorFn>()(show);
-  }
-  return ShowCursor(show);
+  if (!g_show_cursor) return ShowCursor(show);
+  auto call = g_show_cursor->Enter<ShowCursorFn>();
+  return call.original(show);
 }
 
 void CallOrigClipCursor(const RECT* rc) noexcept {
-  if (g_clip_cursor && g_clip_cursor->installed()) {
-    g_clip_cursor->Original<ClipCursorFn>()(rc);
-  } else {
+  if (!g_clip_cursor) {
     ClipCursor(rc);
+    return;
   }
+  auto call = g_clip_cursor->Enter<ClipCursorFn>();
+  call.original(rc);
 }
 
 void CallOrigSetCursor(HCURSOR h) noexcept {
-  if (g_set_cursor && g_set_cursor->installed()) {
-    g_set_cursor->Original<SetCursorFn>()(h);
-  } else {
+  if (!g_set_cursor) {
     SetCursor(h);
+    return;
   }
+  auto call = g_set_cursor->Enter<SetCursorFn>();
+  call.original(h);
+}
+
+// If a hook cannot be taken out, calls still reach the detours, so all of them stay and pass
+// the calls on until a later attempt succeeds. Needs g_cursor_mutex.
+Status RemoveHooks(uint32_t drain_timeout_ms) {
+  if (!g_group) return Status::Ok();
+  const Status st = g_group->Rollback(drain_timeout_ms);
+  if (!st) return st;
+  // The hooks are off, but a call can still be on its way into a detour.
+  g_removed_group = std::move(g_group);
+  return st;
 }
 
 }  // namespace
@@ -175,6 +186,7 @@ Status CursorLeaseController::Install(const CursorLeaseConfig& cfg) {
   if (g_installed.load(std::memory_order_acquire)) {
     return Status::Ok("CursorLeaseController already installed");
   }
+  if (const Status left = RemoveHooks(2000); !left) return left;
 
   g_filter_mode.store(static_cast<uint8_t>(cfg.filter_mode), std::memory_order_relaxed);
   g_target_count.store(0, std::memory_order_release);
@@ -225,11 +237,7 @@ Status CursorLeaseController::Install(const CursorLeaseConfig& cfg) {
 
   const Status st = g_group->Commit();
   if (!st) {
-    g_group.reset();
-    g_set_cursor_pos = nullptr;
-    g_clip_cursor = nullptr;
-    g_set_cursor = nullptr;
-    g_show_cursor = nullptr;
+    RemoveHooks(0);
     return st;
   }
 
@@ -239,20 +247,11 @@ Status CursorLeaseController::Install(const CursorLeaseConfig& cfg) {
 
 Status CursorLeaseController::Shutdown(uint32_t drain_timeout_ms) {
   std::lock_guard<std::mutex> lk(g_cursor_mutex);
-  if (!g_installed.exchange(false, std::memory_order_acq_rel)) {
+  if (!g_installed.exchange(false, std::memory_order_acq_rel) && !g_group) {
     return Status::Ok("CursorLeaseController already stopped");
   }
   g_demand.SetTransitionCallback({});
-  Status st = Status::Ok();
-  if (g_group) {
-    st = g_group->Rollback(drain_timeout_ms);
-    g_group.reset();
-  }
-  g_set_cursor_pos = nullptr;
-  g_clip_cursor = nullptr;
-  g_set_cursor = nullptr;
-  g_show_cursor = nullptr;
-  return st;
+  return RemoveHooks(drain_timeout_ms);
 }
 
 bool CursorLeaseController::AddTargetModule(uintptr_t module_base) {

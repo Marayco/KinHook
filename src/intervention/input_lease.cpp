@@ -52,6 +52,7 @@ thread_local int t_bypass_depth = 0;
 
 std::mutex g_ctrl_mutex;
 std::unique_ptr<hooks::HookGroup> g_group;
+std::unique_ptr<hooks::HookGroup> g_removed_group;
 DemandRegistry g_demand("input_isolation");
 DemandRegistry::TransitionFn g_user_transition;
 
@@ -151,6 +152,8 @@ bool AddrInList(const AtomicRange* spans, const std::atomic<size_t>& count_atom,
 
 // Lock-free, zero-allocation hot-path caller provenance filter.
 bool IsTargetModuleCaller(void* ret_addr) noexcept {
+  // After a Shutdown that could not take the hooks out, every call passes.
+  if (!g_installed.load(std::memory_order_acquire)) return false;
   if (t_bypass_depth > 0 || !ret_addr) return false;
   const auto addr = reinterpret_cast<uintptr_t>(ret_addr);
   if (AddrInList(g_exempt_spans, g_exempt_count, addr)) return false;
@@ -176,15 +179,14 @@ bool IsPulseActiveForTargetCaller(int* out_vkey) noexcept {
 
 UINT WINAPI DetourGetRawInputData(HRAWINPUT hRawInput, UINT uiCommand, LPVOID pData,
                                   PUINT pcbSize, UINT cbSizeHeader) {
-  auto orig = g_get_raw_input_data->Original<GetRawInputDataFn>();
-  auto r = g_get_raw_input_data->Rundown().TryEnter();
+  auto call = g_get_raw_input_data->Enter<GetRawInputDataFn>();
   lifecycle::ReentrancyGuard<InputReentrancyTag> guard;
 
   // Service synthetic in-process WM_INPUT packets before delegating to user32!
   const auto hraw_addr = reinterpret_cast<uintptr_t>(hRawInput);
   const auto ring_begin = reinterpret_cast<uintptr_t>(&g_synth_raw_ring[0]);
   const auto ring_end = reinterpret_cast<uintptr_t>(&g_synth_raw_ring[kSynthRawRingSize]);
-  if (r && guard && hraw_addr >= ring_begin && hraw_addr < ring_end &&
+  if (call && guard && hraw_addr >= ring_begin && hraw_addr < ring_end &&
       ((hraw_addr - ring_begin) % sizeof(RAWINPUT)) == 0 &&
       (uiCommand == RID_INPUT || uiCommand == RID_HEADER)) {
     if (!pcbSize || cbSizeHeader != sizeof(RAWINPUTHEADER)) {
@@ -211,8 +213,8 @@ UINT WINAPI DetourGetRawInputData(HRAWINPUT hRawInput, UINT uiCommand, LPVOID pD
     return need;
   }
 
-  const UINT ret = orig(hRawInput, uiCommand, pData, pcbSize, cbSizeHeader);
-  if (!r || !guard) return ret;
+  const UINT ret = call.original(hRawInput, uiCommand, pData, pcbSize, cbSizeHeader);
+  if (!call || !guard) return ret;
 
   void* ret_addr = _ReturnAddress();
   const bool is_target = IsTargetModuleCaller(ret_addr);
@@ -263,11 +265,10 @@ UINT WINAPI DetourGetRawInputData(HRAWINPUT hRawInput, UINT uiCommand, LPVOID pD
 }
 
 UINT WINAPI DetourGetRawInputBuffer(PRAWINPUT pData, PUINT pcbSize, UINT cbSizeHeader) {
-  auto orig = g_get_raw_input_buffer->Original<GetRawInputBufferFn>();
-  auto r = g_get_raw_input_buffer->Rundown().TryEnter();
+  auto call = g_get_raw_input_buffer->Enter<GetRawInputBufferFn>();
   lifecycle::ReentrancyGuard<InputReentrancyTag> guard;
-  const UINT ret = orig(pData, pcbSize, cbSizeHeader);
-  if (r && guard && ret != static_cast<UINT>(-1) && ret > 0 &&
+  const UINT ret = call.original(pData, pcbSize, cbSizeHeader);
+  if (call && guard && ret != static_cast<UINT>(-1) && ret > 0 &&
       IsTargetModuleCaller(_ReturnAddress())) {
     g_raw_input_calls.fetch_add(1, std::memory_order_relaxed);
     if (pData && g_demand.IsDemanded()) {
@@ -279,10 +280,9 @@ UINT WINAPI DetourGetRawInputBuffer(PRAWINPUT pData, PUINT pcbSize, UINT cbSizeH
 }
 
 SHORT WINAPI DetourGetAsyncKeyState(int vKey) {
-  auto orig = g_get_async_key_state->Original<GetAsyncKeyStateFn>();
-  auto r = g_get_async_key_state->Rundown().TryEnter();
+  auto call = g_get_async_key_state->Enter<GetAsyncKeyStateFn>();
   lifecycle::ReentrancyGuard<InputReentrancyTag> guard;
-  if (r && guard) {
+  if (call && guard) {
     void* ret_addr = _ReturnAddress();
     if (IsTargetModuleCaller(ret_addr)) {
       g_key_state_calls.fetch_add(1, std::memory_order_relaxed);
@@ -297,14 +297,13 @@ SHORT WINAPI DetourGetAsyncKeyState(int vKey) {
       }
     }
   }
-  return orig(vKey);
+  return call.original(vKey);
 }
 
 SHORT WINAPI DetourGetKeyState(int nVirtKey) {
-  auto orig = g_get_key_state->Original<GetKeyStateFn>();
-  auto r = g_get_key_state->Rundown().TryEnter();
+  auto call = g_get_key_state->Enter<GetKeyStateFn>();
   lifecycle::ReentrancyGuard<InputReentrancyTag> guard;
-  if (r && guard) {
+  if (call && guard) {
     void* ret_addr = _ReturnAddress();
     if (IsTargetModuleCaller(ret_addr)) {
       g_key_state_calls.fetch_add(1, std::memory_order_relaxed);
@@ -319,14 +318,13 @@ SHORT WINAPI DetourGetKeyState(int nVirtKey) {
       }
     }
   }
-  return orig(nVirtKey);
+  return call.original(nVirtKey);
 }
 
 BOOL WINAPI DetourGetKeyboardState(PBYTE lpKeyState) {
-  auto orig = g_get_keyboard_state->Original<GetKeyboardStateFn>();
-  auto r = g_get_keyboard_state->Rundown().TryEnter();
+  auto call = g_get_keyboard_state->Enter<GetKeyboardStateFn>();
   lifecycle::ReentrancyGuard<InputReentrancyTag> guard;
-  if (r && guard && lpKeyState) {
+  if (call && guard && lpKeyState) {
     void* ret_addr = _ReturnAddress();
     if (IsTargetModuleCaller(ret_addr)) {
       g_key_state_calls.fetch_add(1, std::memory_order_relaxed);
@@ -335,7 +333,7 @@ BOOL WINAPI DetourGetKeyboardState(PBYTE lpKeyState) {
         g_key_state_suppressed.fetch_add(1, std::memory_order_relaxed);
         return TRUE;
       }
-      const BOOL ok = orig(lpKeyState);
+      const BOOL ok = call.original(lpKeyState);
       int pv = 0;
       if (ok && IsPulseActiveForTargetCaller(&pv) && pv >= 0 && pv < 256) {
         lpKeyState[pv] |= 0x80;
@@ -344,16 +342,15 @@ BOOL WINAPI DetourGetKeyboardState(PBYTE lpKeyState) {
       return ok;
     }
   }
-  return orig(lpKeyState);
+  return call.original(lpKeyState);
 }
 
 template <size_t Slot>
 DWORD WINAPI DetourXInputGetState(DWORD dwUserIndex, XInputStateAbi* pState) {
-  auto orig = g_xinput_hooks[Slot]->Original<XInputGetStateFn>();
-  auto r = g_xinput_hooks[Slot]->Rundown().TryEnter();
+  auto call = g_xinput_hooks[Slot]->Enter<XInputGetStateFn>();
   lifecycle::ReentrancyGuard<InputReentrancyTag> guard;
-  const DWORD ret = orig(dwUserIndex, pState);
-  if (r && guard && IsTargetModuleCaller(_ReturnAddress())) {
+  const DWORD ret = call.original(dwUserIndex, pState);
+  if (call && guard && IsTargetModuleCaller(_ReturnAddress())) {
     g_xinput_calls.fetch_add(1, std::memory_order_relaxed);
     if (ret == ERROR_SUCCESS && pState && g_demand.IsDemanded()) {
       std::memset(&pState->Gamepad, 0, sizeof(pState->Gamepad));
@@ -374,6 +371,17 @@ void* XInputDetourForSlot(size_t slot) noexcept {
   }
 }
 
+// If a hook cannot be taken out, calls still reach the detours, so all of them stay and pass
+// the calls on until a later attempt succeeds. Needs g_ctrl_mutex.
+Status RemoveHooks(uint32_t drain_timeout_ms) {
+  if (!g_group) return Status::Ok();
+  const Status st = g_group->Rollback(drain_timeout_ms);
+  if (!st) return st;
+  // The hooks are off, but a call can still be on its way into a detour.
+  g_removed_group = std::move(g_group);
+  return st;
+}
+
 }  // namespace
 
 InputIsolationController::ScopedBypass::ScopedBypass() noexcept { ++t_bypass_depth; }
@@ -384,6 +392,7 @@ Status InputIsolationController::Install(const InputIsolationConfig& cfg) {
   if (g_installed.load(std::memory_order_acquire)) {
     return Status::Ok("InputIsolationController already installed");
   }
+  if (const Status left = RemoveHooks(2000); !left) return left;
 
   g_filter_mode.store(static_cast<uint8_t>(cfg.filter_mode), std::memory_order_relaxed);
   g_allow_key_releases.store(cfg.allow_key_releases, std::memory_order_relaxed);
@@ -405,12 +414,6 @@ Status InputIsolationController::Install(const InputIsolationConfig& cfg) {
   }
 
   g_group = std::make_unique<hooks::HookGroup>("InputIsolationLease");
-  g_get_raw_input_data = nullptr;
-  g_get_raw_input_buffer = nullptr;
-  g_get_async_key_state = nullptr;
-  g_get_key_state = nullptr;
-  g_get_keyboard_state = nullptr;
-  for (auto*& h : g_xinput_hooks) h = nullptr;
 
   auto add_api = [&](HMODULE mod, const char* sym, void* detour,
                      const std::string& label) -> hooks::InlineHook* {
@@ -494,7 +497,7 @@ Status InputIsolationController::Install(const InputIsolationConfig& cfg) {
 
   const Status st = g_group->Commit();
   if (!st) {
-    g_group.reset();
+    RemoveHooks(0);
     return st;
   }
 
@@ -504,23 +507,12 @@ Status InputIsolationController::Install(const InputIsolationConfig& cfg) {
 
 Status InputIsolationController::Shutdown(uint32_t drain_timeout_ms) {
   std::lock_guard<std::mutex> lk(g_ctrl_mutex);
-  if (!g_installed.exchange(false, std::memory_order_acq_rel)) {
+  if (!g_installed.exchange(false, std::memory_order_acq_rel) && !g_group) {
     return Status::Ok("InputIsolationController already stopped");
   }
   g_user_transition = {};
   g_demand.SetTransitionCallback({});
-  Status st = Status::Ok();
-  if (g_group) {
-    st = g_group->Rollback(drain_timeout_ms);
-    g_group.reset();
-  }
-  g_get_raw_input_data = nullptr;
-  g_get_raw_input_buffer = nullptr;
-  g_get_async_key_state = nullptr;
-  g_get_key_state = nullptr;
-  g_get_keyboard_state = nullptr;
-  for (auto*& h : g_xinput_hooks) h = nullptr;
-  return st;
+  return RemoveHooks(drain_timeout_ms);
 }
 
 bool InputIsolationController::AddTargetModule(uintptr_t module_base) {
