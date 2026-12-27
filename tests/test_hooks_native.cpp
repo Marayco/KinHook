@@ -572,6 +572,53 @@ int PatchInsidePatch() {
 
 void TestPatchInsidePatch() { CHECK(RunAlone(L"--patch-inside-patch") == 0); }
 
+uint8_t* g_contested = nullptr;
+const uint8_t kContestedOther[] = {0xE9, 0x10, 0, 0, 0};
+
+// Another tool patches the target after Install has read and checked it. Its bytes must stay,
+// and the hook must not keep a copy of what was there before.
+void TestTargetChangedDuringInstall() {
+  // mov eax, 1; ret
+  const uint8_t stub[] = {0xB8, 1, 0, 0, 0, 0xC3};
+  g_contested = static_cast<uint8_t*>(
+      VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+  CHECK(g_contested != nullptr);
+  if (!g_contested) return;
+  std::memcpy(g_contested, stub, sizeof(stub));
+  DWORD old = 0;
+  CHECK(VirtualProtect(g_contested, 4096, PAGE_EXECUTE_READ, &old));
+
+  hooks::InlineHookConfig cfg;
+  cfg.name = "Contested";
+  cfg.target = reinterpret_cast<uintptr_t>(g_contested);
+  cfg.detour = reinterpret_cast<uintptr_t>(&DetourAdd);
+  hooks::InlineHook hook;
+  for (const bool suspend : {true, false}) {
+    cfg.suspend_threads = suspend;
+    {
+      ProtectWatch watch([](LPVOID address, DWORD protect) {
+        if (address == g_contested && protect == PAGE_EXECUTE_READWRITE)
+          std::memcpy(g_contested, kContestedOther, sizeof(kContestedOther));
+      });
+      CHECK(hook.Install(cfg).code == StatusCode::PreimageMismatch);
+    }
+    CHECK(!hook.installed() && hook.trampoline() == 0);
+    CHECK(std::memcmp(g_contested, kContestedOther, sizeof(kContestedOther)) == 0);
+    MEMORY_BASIC_INFORMATION mbi{};
+    CHECK(VirtualQuery(g_contested, &mbi, sizeof(mbi)) && mbi.Protect == PAGE_EXECUTE_READ);
+    CHECK(hook.Remove().ok());
+
+    // The same object installs once the target has settled.
+    CHECK(VirtualProtect(g_contested, 4096, PAGE_EXECUTE_READWRITE, &old));
+    std::memcpy(g_contested, stub, sizeof(stub));
+    CHECK(VirtualProtect(g_contested, 4096, PAGE_EXECUTE_READ, &old));
+    CHECK(hook.Install(cfg).ok());
+    CHECK(hook.Remove().ok());
+    CHECK(std::memcmp(g_contested, stub, sizeof(stub)) == 0);
+  }
+  VirtualFree(g_contested, 0, MEM_RELEASE);
+}
+
 void TestHookGroupAtomicRollback() {
   hooks::HookGroup grp("RollbackGroup");
   grp.AddPreimage({"BadPreimage", reinterpret_cast<uintptr_t>(&TargetMul), "DE AD BE EF"});
@@ -1270,6 +1317,7 @@ int main(int argc, char** argv) {
   TestTwoThreadsPatchOnePage();
   TestRemoveAtProcessExit();
   TestPatchInsidePatch();
+  TestTargetChangedDuringInstall();
   std::printf("test_hooks_native (%s): %d checks, %d failures\n",
               kCurrentArch == Architecture::X64 ? "x64" : "x86", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;

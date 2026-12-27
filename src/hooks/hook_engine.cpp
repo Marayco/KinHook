@@ -7,6 +7,7 @@
 #include <tlhelp32.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstring>
 #include <limits>
@@ -228,10 +229,14 @@ struct RelocationPlan {
   std::vector<std::pair<uintptr_t, uintptr_t>> ip_map;
 };
 
-// Decodes and relocates instructions starting at `target` for at least `min_bytes`
-// into a trampoline positioned at `trampoline_base`.
-Status BuildRelocatedTrampoline(uintptr_t target, uintptr_t trampoline_base,
-                                size_t min_bytes, RelocationPlan* plan) {
+// Enough for the longest displaced span: 13 bytes and one more instruction of 15.
+using TargetBytes = std::array<uint8_t, 64>;
+
+// Decodes and relocates the instructions in `src_buf`, a copy of the bytes at `target`, for
+// at least `min_bytes` into a trampoline positioned at `trampoline_base`.
+Status BuildRelocatedTrampoline(uintptr_t target, const TargetBytes& src_buf,
+                                uintptr_t trampoline_base, size_t min_bytes,
+                                RelocationPlan* plan) {
   if (!plan) return Status::Error(StatusCode::InvalidArgument, "Null relocation plan");
   *plan = RelocationPlan{};
 
@@ -242,12 +247,6 @@ Status BuildRelocatedTrampoline(uintptr_t target, uintptr_t trampoline_base,
   ZydisDecoderInit(&decoder, ZYDIS_MACHINE_MODE_LEGACY_32, ZYDIS_STACK_WIDTH_32);
 #endif
 
-  uint8_t src_buf[64]{};
-  if (!memory::ReadSafe(target, src_buf, sizeof(src_buf))) {
-    return Status::Error(StatusCode::PreimageMismatch,
-                         "Cannot read target instructions at " + HexAddress(target));
-  }
-
   struct DecodedItem {
     size_t offset{0};
     ZydisDecodedInstruction instr{};
@@ -256,14 +255,14 @@ Status BuildRelocatedTrampoline(uintptr_t target, uintptr_t trampoline_base,
   std::vector<DecodedItem> items;
   size_t offset = 0;
   while (offset < min_bytes) {
-    if (offset >= sizeof(src_buf)) {
+    if (offset >= src_buf.size()) {
       return Status::Error(StatusCode::UnsupportedRelocation,
                            "Stolen prologue exceeds decode buffer");
     }
     DecodedItem item;
     item.offset = offset;
-    if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(&decoder, src_buf + offset,
-                                             sizeof(src_buf) - offset, &item.instr,
+    if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(&decoder, src_buf.data() + offset,
+                                             src_buf.size() - offset, &item.instr,
                                              item.operands))) {
       return Status::Error(StatusCode::UnsupportedRelocation,
                            "Zydis failed to decode instruction at " +
@@ -290,7 +289,7 @@ Status BuildRelocatedTrampoline(uintptr_t target, uintptr_t trampoline_base,
                          "Displaced instructions must fit in one executable memory region");
   }
   plan->stolen_bytes = offset;
-  plan->original_bytes.assign(src_buf, src_buf + offset);
+  plan->original_bytes.assign(src_buf.begin(), src_buf.begin() + offset);
 
   // Fail closed if any stolen direct branch targets the interior of the stolen span.
   for (const auto& item : items) {
@@ -318,7 +317,7 @@ Status BuildRelocatedTrampoline(uintptr_t target, uintptr_t trampoline_base,
     const uintptr_t dst_ip = trampoline_base + plan->trampoline_code.size();
     plan->ip_map.push_back({src_ip, dst_ip});
 
-    const uint8_t* raw = src_buf + item.offset;
+    const uint8_t* raw = src_buf.data() + item.offset;
     const size_t len = item.instr.length;
 
     if (item.instr.mnemonic == ZYDIS_MNEMONIC_LOOP ||
@@ -527,6 +526,11 @@ Status InlineHook::Install(const InlineHookConfig& config) {
                          "Target address is not executable: " + HexAddress(config.target));
   }
 
+  // Read once, before any check. What the checks saw, what is decoded and what stands there
+  // when the patch is written are all held against this copy.
+  TargetBytes before{};
+  const bool readable = memory::ReadSafe(config.target, before.data(), before.size());
+
   if (!config.preimages.empty()) {
     const Status pre = target::VerifyPreimages(config.preimages);
     if (!pre) return pre;
@@ -552,6 +556,11 @@ Status InlineHook::Install(const InlineHookConfig& config) {
     }
   }
 
+  if (!readable) {
+    return Status::Error(StatusCode::PreimageMismatch,
+                         "Cannot read target instructions at " + HexAddress(config.target));
+  }
+
   constexpr size_t kPageAlloc = 4096;
   void* page = AllocExecutableNear(config.target, kPageAlloc);
   bool far_patch = false;
@@ -571,7 +580,8 @@ Status InlineHook::Install(const InlineHookConfig& config) {
   const auto tramp_base = reinterpret_cast<uintptr_t>(page);
   RelocationPlan plan;
   const size_t patch_size = far_patch ? kFarPatchSize : kPatchSize;
-  const Status reloc = BuildRelocatedTrampoline(config.target, tramp_base, patch_size, &plan);
+  const Status reloc =
+      BuildRelocatedTrampoline(config.target, before, tramp_base, patch_size, &plan);
   if (!reloc) {
     VirtualFree(page, 0, MEM_RELEASE);
     return reloc;
@@ -646,22 +656,39 @@ Status InlineHook::Install(const InlineHookConfig& config) {
   std::vector<SuspendedThread> suspended;
   if (config.suspend_threads) suspended = SuspendOtherThreads();
 
-  // A detour can run before Install returns. Publish the callable original
-  // before routing any caller into the detour, independently of receipt creation.
-  FlushInstructionCache(GetCurrentProcess(), page, kPageAlloc);
-  impl_->original.store(tramp_base, std::memory_order_release);
-  std::memcpy(reinterpret_cast<void*>(config.target), patch_bytes.data(), patch_bytes.size());
-  FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<void*>(config.target),
-                        patch_bytes.size());
-
-  if (config.suspend_threads) {
+  // Another tool may have patched the target since it was read. The trampoline would then
+  // hold the wrong instructions, and Remove would write stale bytes back.
+  const auto& original_bytes = impl_->receipt.original_bytes;
+  const bool unchanged = std::memcmp(reinterpret_cast<const void*>(config.target),
+                                     original_bytes.data(), original_bytes.size()) == 0;
+  if (unchanged) {
+    // A detour can run before Install returns. Publish the callable original
+    // before routing any caller into the detour, independently of receipt creation.
+    FlushInstructionCache(GetCurrentProcess(), page, kPageAlloc);
+    impl_->original.store(tramp_base, std::memory_order_release);
+    std::memcpy(reinterpret_cast<void*>(config.target), patch_bytes.data(), patch_bytes.size());
+    FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<void*>(config.target),
+                          patch_bytes.size());
     FixupSuspendedThreadIps(suspended, config.target, config.target + plan.stolen_bytes,
                             plan.ip_map);
-    ResumeAndCloseThreads(suspended);
   }
+  ResumeAndCloseThreads(suspended);
 
   DWORD ignored = 0;
   VirtualProtect(reinterpret_cast<void*>(config.target), plan.stolen_bytes, old_protect, &ignored);
+
+  if (!unchanged) {
+    impl_->installed = false;
+    impl_->alloc_page = nullptr;
+    impl_->alloc_size = 0;
+    VirtualFree(page, 0, MEM_RELEASE);
+    const Status changed =
+        Status::Error(StatusCode::PreimageMismatch,
+                      "Target changed while the hook was being installed: " + impl_->receipt.name);
+    impl_->receipt = HookReceipt{};
+    impl_->receipt.last_status = changed;
+    return changed;
+  }
 
   return success;
 }
