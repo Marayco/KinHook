@@ -7,6 +7,8 @@
 
 #include <cstring>
 
+#include "patch_lock.hpp"
+
 namespace kinhook::hooks {
 namespace {
 
@@ -101,6 +103,7 @@ Status IatHook::Install(const IatHookConfig& config) {
     }
   }
 
+  PatchLock lock;
   DWORD old_protect = 0;
   if (!VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &old_protect)) {
     return Status::Error(StatusCode::MemoryProtectionFailed,
@@ -143,6 +146,7 @@ Status IatHook::Install(const IatHookConfig& config) {
 Status IatHook::Remove() {
   if (!installed_ || !slot_address_) return Status::Ok();
   auto** slot = reinterpret_cast<void**>(slot_address_);
+  PatchLock lock;
   DWORD old_protect = 0;
   if (!VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &old_protect)) {
     return Status::Error(StatusCode::MemoryProtectionFailed,

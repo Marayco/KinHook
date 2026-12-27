@@ -15,6 +15,7 @@
 #include "Zydis.h"
 #include "kinhook/core/memory.hpp"
 #include "kinhook/core/provenance.hpp"
+#include "patch_lock.hpp"
 
 namespace kinhook::hooks {
 namespace {
@@ -626,6 +627,7 @@ Status InlineHook::Install(const InlineHookConfig& config) {
   if (!impl_) impl_ = std::make_unique<Impl>();
   impl_->rundown.Reset();
   // Switch page protection, suspend threads, fix IPs, write patch, flush icache.
+  PatchLock lock;
   DWORD old_protect = 0;
   if (!VirtualProtect(reinterpret_cast<void*>(config.target), plan.stolen_bytes,
                       PAGE_EXECUTE_READWRITE, &old_protect)) {
@@ -672,36 +674,42 @@ Status InlineHook::RemoveBehindStub(uint32_t drain_timeout_ms, const EntryStub& 
   if (!impl_ || !impl_->installed) return Status::Ok();
 
   auto& r = impl_->receipt;
-  if (!CanPatchSpan(r.target, r.original_bytes.size())) {
-    r.last_status = Status::Error(StatusCode::MemoryProtectionFailed,
-                                  "Cannot safely restore target protection for " + r.name);
-    return r.last_status;
+  bool owned = false;
+  {
+    PatchLock lock;  // Released before the drain, which waits for other threads.
+    if (!CanPatchSpan(r.target, r.original_bytes.size())) {
+      r.last_status = Status::Error(StatusCode::MemoryProtectionFailed,
+                                    "Cannot safely restore target protection for " + r.name);
+      return r.last_status;
+    }
+    DWORD old_protect = 0;
+    if (!VirtualProtect(reinterpret_cast<void*>(r.target), r.original_bytes.size(),
+                        PAGE_EXECUTE_READWRITE, &old_protect)) {
+      return Status::Error(StatusCode::MemoryProtectionFailed,
+                           "VirtualProtect failed during hook removal", GetLastError());
+    }
+
+    std::vector<SuspendedThread> suspended;
+    if (impl_->suspend_threads) suspended = SuspendOtherThreads();
+
+    // A newer detour may still forward to us. Compare under the same suspension
+    // as the write, without allocating or closing admission on a conflict.
+    owned = std::memcmp(reinterpret_cast<const void*>(r.target), r.patched_bytes.data(),
+                        r.patched_bytes.size()) == 0;
+    if (owned) {
+      impl_->rundown.BeginRetire();
+      std::memcpy(reinterpret_cast<void*>(r.target), r.original_bytes.data(),
+                  r.original_bytes.size());
+      FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<void*>(r.target),
+                            r.original_bytes.size());
+    }
+
+    if (impl_->suspend_threads) ResumeAndCloseThreads(suspended);
+
+    DWORD ignored = 0;
+    VirtualProtect(reinterpret_cast<void*>(r.target), r.original_bytes.size(), old_protect,
+                   &ignored);
   }
-  DWORD old_protect = 0;
-  if (!VirtualProtect(reinterpret_cast<void*>(r.target), r.original_bytes.size(),
-                      PAGE_EXECUTE_READWRITE, &old_protect)) {
-    return Status::Error(StatusCode::MemoryProtectionFailed,
-                         "VirtualProtect failed during hook removal", GetLastError());
-  }
-
-  std::vector<SuspendedThread> suspended;
-  if (impl_->suspend_threads) suspended = SuspendOtherThreads();
-
-  // A newer detour may still forward to us. Compare under the same suspension
-  // as the write, without allocating or closing admission on a conflict.
-  const bool owned = std::memcmp(reinterpret_cast<const void*>(r.target),
-                                 r.patched_bytes.data(), r.patched_bytes.size()) == 0;
-  if (owned) {
-    impl_->rundown.BeginRetire();
-    std::memcpy(reinterpret_cast<void*>(r.target), r.original_bytes.data(), r.original_bytes.size());
-    FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<void*>(r.target),
-                          r.original_bytes.size());
-  }
-
-  if (impl_->suspend_threads) ResumeAndCloseThreads(suspended);
-
-  DWORD ignored = 0;
-  VirtualProtect(reinterpret_cast<void*>(r.target), r.original_bytes.size(), old_protect, &ignored);
 
   if (!owned) {
     r.last_status = Status::Error(StatusCode::ForeignHookDetected,
@@ -755,27 +763,30 @@ bool WaitUntilIdle(uintptr_t first_start, uintptr_t first_end, uintptr_t second_
       if (GetTickCount64() >= deadline) return false;
       Sleep(1);
     }
-    auto suspended = SuspendOtherThreads();
     bool any_inside = false;
-    for (const auto& t : suspended) {
-      CONTEXT ctx{};
-      ctx.ContextFlags = CONTEXT_CONTROL;
-      if (GetThreadContext(t.handle, &ctx)) {
+    {
+      PatchLock lock;
+      auto suspended = SuspendOtherThreads();
+      for (const auto& t : suspended) {
+        CONTEXT ctx{};
+        ctx.ContextFlags = CONTEXT_CONTROL;
+        if (GetThreadContext(t.handle, &ctx)) {
 #if defined(_M_X64) || defined(__x86_64__)
-        const uintptr_t ip = ctx.Rip;
+          const uintptr_t ip = ctx.Rip;
 #else
-        const uintptr_t ip = ctx.Eip;
+          const uintptr_t ip = ctx.Eip;
 #endif
-        if ((ip >= first_start && ip < first_end) || (ip >= second_start && ip < second_end)) {
-          any_inside = true;
-          break;
+          if ((ip >= first_start && ip < first_end) || (ip >= second_start && ip < second_end)) {
+            any_inside = true;
+            break;
+          }
         }
       }
+      // GetThreadContext returns only once its thread has stopped, so the counter is
+      // read last.
+      if (in_flight && *in_flight != 0) any_inside = true;
+      ResumeAndCloseThreads(suspended);
     }
-    // GetThreadContext returns only once its thread has stopped, so the counter is
-    // read last.
-    if (in_flight && *in_flight != 0) any_inside = true;
-    ResumeAndCloseThreads(suspended);
     if (!any_inside) return true;
     if (GetTickCount64() >= deadline) return false;
     Sleep(1);

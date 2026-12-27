@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -392,6 +393,184 @@ void TestIatOriginalDuringInstall() {
   }
   CHECK(ReadImportedClock() != 0);
 }
+
+hooks::IatHook g_shared_page_id;
+DWORD WINAPI SharedPageId() { return g_shared_page_id.Original<DWORD(WINAPI*)()>()(); }
+
+std::atomic<int> g_open_spans{0};
+std::atomic<int> g_overlaps{0};
+thread_local bool t_span_open = false;
+
+// Two threads change hooks whose patches lie in one page. Each patch makes the page writable
+// for a moment, so the first to finish would close it under the second.
+void TestTwoThreadsPatchOnePage() {
+  constexpr int kCycles = 10;
+  ProtectWatch watch([](LPVOID, DWORD) {
+    // Every install and removal opens its span once and closes it once.
+    t_span_open = !t_span_open;
+    if (t_span_open) {
+      if (g_open_spans.fetch_add(1) != 0) g_overlaps.fetch_add(1);
+      Sleep(2);
+    } else {
+      g_open_spans.fetch_sub(1);
+    }
+  });
+
+  std::atomic<int> failed{0};
+  const auto together = [&](const auto& cycle) {
+    std::atomic<int> ready{0};
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 2; ++t) {
+      threads.emplace_back([&, t] {
+        ready.fetch_add(1);
+        while (ready.load() < 2) std::this_thread::yield();
+        for (int i = 0; i < kCycles; ++i) {
+          if (!cycle(t)) failed.fetch_add(1);
+        }
+      });
+    }
+    for (auto& t : threads) t.join();
+  };
+
+  together([](int t) {
+    hooks::IatHook& hook = t ? g_shared_page_id : g_early_clock;
+    hooks::IatHookConfig cfg;
+    cfg.import_dll = "kernel32.dll";
+    cfg.import_function = t ? "GetCurrentProcessId" : "GetTickCount64";
+    cfg.detour = t ? reinterpret_cast<uintptr_t>(&SharedPageId)
+                   : reinterpret_cast<uintptr_t>(&EarlyClock);
+    return hook.Install(cfg).ok() && hook.Remove().ok();
+  });
+  CHECK(failed.load() == 0);
+  CHECK(g_overlaps.load() == 0);
+
+  // mov eax, 1; ret
+  const uint8_t stub[] = {0xB8, 1, 0, 0, 0, 0xC3};
+  auto* page = static_cast<uint8_t*>(
+      VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+  CHECK(page != nullptr);
+  if (!page) return;
+  std::memset(page, 0xCC, 4096);
+  std::memcpy(page, stub, sizeof(stub));
+  std::memcpy(page + 64, stub, sizeof(stub));
+  DWORD old = 0;
+  CHECK(g_protect_original(page, 4096, PAGE_EXECUTE_READ, &old));
+  FlushInstructionCache(GetCurrentProcess(), page, 4096);
+  together([page](int t) {
+    hooks::InlineHook hook;
+    hooks::InlineHookConfig cfg;
+    cfg.target = reinterpret_cast<uintptr_t>(page + (t ? 64 : 0));
+    cfg.detour = reinterpret_cast<uintptr_t>(&DetourAdd);
+    return hook.Install(cfg).ok() && hook.Remove().ok();
+  });
+  CHECK(failed.load() == 0);
+  CHECK(g_overlaps.load() == 0);
+  CHECK(std::memcmp(page, stub, sizeof(stub)) == 0);
+  CHECK(std::memcmp(page + 64, stub, sizeof(stub)) == 0);
+  MEMORY_BASIC_INFORMATION mbi{};
+  CHECK(VirtualQuery(page, &mbi, sizeof(mbi)) && mbi.Protect == PAGE_EXECUTE_READ);
+  VirtualFree(page, 0, MEM_RELEASE);
+}
+
+constexpr UINT kRemovedAtExit = 42;
+std::atomic<bool> g_patch_open{false};
+bool g_remove_at_exit = false;
+
+void NTAPI RemoveAtExit(PVOID, DWORD reason, PVOID) {
+  if (reason != DLL_PROCESS_DETACH || !g_remove_at_exit) return;
+  const bool removed = g_forward_hook.Remove().ok() && TargetMul(4, 5) == 21;
+  TerminateProcess(GetCurrentProcess(), removed ? kRemovedAtExit : 1);
+}
+
+// Runs in a process of its own: ends it while another thread is in the middle of a patch.
+int ExitDuringPatch() {
+  hooks::InlineHookConfig cfg;
+  cfg.target = reinterpret_cast<uintptr_t>(&TargetMul);
+  cfg.detour = reinterpret_cast<uintptr_t>(&DetourForward);
+  if (!g_forward_hook.Install(cfg).ok()) return 3;
+  ProtectWatch watch([](LPVOID address, DWORD) {
+    if (address != reinterpret_cast<LPVOID>(&TargetAdd)) return;
+    g_patch_open.store(true);
+    Sleep(INFINITE);
+  });
+  std::thread patcher([cfg]() mutable {
+    cfg.target = reinterpret_cast<uintptr_t>(&TargetAdd);
+    cfg.detour = reinterpret_cast<uintptr_t>(&DetourAdd);
+    g_add_hook.Install(cfg);
+  });
+  while (!g_patch_open.load()) Sleep(1);
+  g_remove_at_exit = true;
+  ExitProcess(2);
+}
+
+// Runs this program again with one argument and returns its exit code.
+DWORD RunAlone(const wchar_t* argument) {
+  wchar_t path[MAX_PATH]{};
+  CHECK(GetModuleFileNameW(nullptr, path, MAX_PATH) != 0);
+  std::wstring arguments = std::wstring(L"test ") + argument;
+  STARTUPINFOW startup{};
+  startup.cb = sizeof(startup);
+  PROCESS_INFORMATION child{};
+  const BOOL started = CreateProcessW(path, arguments.data(), nullptr, nullptr, FALSE, 0, nullptr,
+                                      nullptr, &startup, &child);
+  CHECK(started);
+  if (!started) return STILL_ACTIVE;
+  CHECK(WaitForSingleObject(child.hProcess, 60000) == WAIT_OBJECT_0);
+  DWORD code = STILL_ACTIVE;
+  CHECK(GetExitCodeProcess(child.hProcess, &code));
+  TerminateProcess(child.hProcess, 1);
+  CloseHandle(child.hThread);
+  CloseHandle(child.hProcess);
+  return code;
+}
+
+// Process exit kills the other threads, also one that is patching. A hook that is removed after
+// that, as a module detaches, must not wait for it.
+void TestRemoveAtProcessExit() { CHECK(RunAlone(L"--exit-during-patch") == kRemovedAtExit); }
+
+std::thread g_other_patch;
+std::atomic<bool> g_other_patch_done{false};
+bool g_inner_patch_ok = false;
+bool g_other_patch_waited = false;
+
+// Runs in a process of its own, as a thread that waits for itself never ends. The detour of
+// VirtualProtect changes a second hook in the middle of the first one's patch.
+int PatchInsidePatch() {
+  ProtectWatch watch([](LPVOID address, DWORD protect) {
+    if (address != reinterpret_cast<LPVOID>(&TargetMul)) return;
+    if (protect != PAGE_EXECUTE_READWRITE) return;
+    if (g_add_hook.installed()) {
+      g_inner_patch_ok = g_add_hook.Remove().ok();
+      return;
+    }
+    hooks::InlineHookConfig cfg;
+    cfg.target = reinterpret_cast<uintptr_t>(&TargetAdd);
+    cfg.detour = reinterpret_cast<uintptr_t>(&DetourAdd);
+    g_inner_patch_ok = g_add_hook.Install(cfg).ok();
+    // The first patch is still open, so another thread has to wait.
+    g_other_patch = std::thread([] {
+      hooks::IatHookConfig other;
+      other.import_dll = "kernel32.dll";
+      other.import_function = "GetTickCount64";
+      other.detour = reinterpret_cast<uintptr_t>(&EarlyClock);
+      g_other_patch_done.store(g_early_clock.Install(other).ok());
+    });
+    Sleep(200);
+    g_other_patch_waited = !g_other_patch_done.load();
+  });
+  hooks::InlineHookConfig cfg;
+  cfg.target = reinterpret_cast<uintptr_t>(&TargetMul);
+  cfg.detour = reinterpret_cast<uintptr_t>(&DetourForward);
+  const bool installed = g_forward_hook.Install(cfg).ok();
+  if (g_other_patch.joinable()) g_other_patch.join();
+  if (!installed || !g_inner_patch_ok || !g_add_hook.installed()) return 1;
+  if (!g_other_patch_waited || !g_other_patch_done.load()) return 2;
+  g_inner_patch_ok = false;
+  if (!g_forward_hook.Remove().ok() || !g_inner_patch_ok) return 3;
+  return g_early_clock.Remove().ok() && TargetAdd(2, 3) == 12 && TargetMul(4, 5) == 21 ? 0 : 4;
+}
+
+void TestPatchInsidePatch() { CHECK(RunAlone(L"--patch-inside-patch") == 0); }
 
 void TestHookGroupAtomicRollback() {
   hooks::HookGroup grp("RollbackGroup");
@@ -800,6 +979,17 @@ void TestFindVTablesBySlot() {
 
 }  // namespace
 
+// The loader calls this with DLL_PROCESS_DETACH after it has ended the other threads.
+#if defined(_M_X64) || defined(__x86_64__)
+#pragma const_seg(".CRT$XLB")
+extern "C" const PIMAGE_TLS_CALLBACK g_exit_callback = &RemoveAtExit;
+#pragma const_seg()
+#else
+#pragma data_seg(".CRT$XLB")
+extern "C" PIMAGE_TLS_CALLBACK g_exit_callback = &RemoveAtExit;
+#pragma data_seg()
+#endif
+
 #if defined(_M_X64) || defined(__x86_64__)
 // A streamed game can leave no free allocation block near its image. Reserve every
 // free block within the former 0x70000000 search window and require the detour to
@@ -1053,7 +1243,9 @@ void TestHookGroupRetryAfterAllocationFailure() {
 }
 #endif
 
-int main() {
+int main(int argc, char** argv) {
+  if (argc > 1 && std::strcmp(argv[1], "--exit-during-patch") == 0) return ExitDuringPatch();
+  if (argc > 1 && std::strcmp(argv[1], "--patch-inside-patch") == 0) return PatchInsidePatch();
   TestInlineHookAndReceiptTamper();
   TestOriginalDuringInstall();
   TestMidHook();
@@ -1075,6 +1267,9 @@ int main() {
 #endif
   TestIatOwnerOrder();
   TestIatOriginalDuringInstall();
+  TestTwoThreadsPatchOnePage();
+  TestRemoveAtProcessExit();
+  TestPatchInsidePatch();
   std::printf("test_hooks_native (%s): %d checks, %d failures\n",
               kCurrentArch == Architecture::X64 ? "x64" : "x86", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
