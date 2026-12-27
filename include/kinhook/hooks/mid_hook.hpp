@@ -72,8 +72,11 @@ class MidHook {
   Status Install(const MidHookConfig& config);
   // A conflicting patch leaves the hook active. Keep the callback and hook
   // alive until the later owner detaches and Remove succeeds.
+  // On Timeout a callback is still inside: call Remove again to finish. Until that returns Ok,
+  // Install refuses and the module must stay loaded.
   Status Remove(uint32_t drain_timeout_ms = 5000);
 
+  // False after a Timeout too. Only Remove returning Ok means that the removal is finished.
   bool installed() const noexcept;
   const HookReceipt& Receipt() const noexcept;
   Status VerifyIntegrity() const;

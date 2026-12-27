@@ -498,17 +498,28 @@ struct InlineHook::Impl {
   HookReceipt receipt;
   lifecycle::CallbackRundown rundown;
   bool suspend_threads{true};
+
+  Status RestoreTarget();
 };
 
 InlineHook::InlineHook() = default;
 
-InlineHook::~InlineHook() { Remove(); }
+InlineHook::~InlineHook() { Discard(); }
+
+void InlineHook::Discard() noexcept {
+  if (!impl_) return;
+  // A removal that has timed out before had its wait.
+  Remove(impl_->installed ? 5000 : 0);
+  // If the page is still held, so is the rundown in Impl: a callback that is inside leaves
+  // through both. Give up the memory instead of freeing it under the thread.
+  if (impl_->alloc_page) (void)impl_.release();
+}
 
 InlineHook::InlineHook(InlineHook&& other) noexcept : impl_(std::move(other.impl_)) {}
 
 InlineHook& InlineHook::operator=(InlineHook&& other) noexcept {
   if (this != &other) {
-    Remove();
+    Discard();
     impl_ = std::move(other.impl_);
   }
   return *this;
@@ -518,6 +529,8 @@ Status InlineHook::Install(const InlineHookConfig& config) {
   if (impl_ && impl_->installed) {
     return Status::Error(StatusCode::AlreadyHooked, "InlineHook already installed: " + config.name);
   }
+  // Finish a removal that timed out, if its callbacks have left by now.
+  if (const Status removed = Remove(0); !removed) return removed;
   if (!config.target || !config.detour) {
     return Status::Error(StatusCode::InvalidArgument, "Target and detour must be non-null");
   }
@@ -697,10 +710,10 @@ Status InlineHook::Remove(uint32_t drain_timeout_ms) {
   return RemoveBehindStub(drain_timeout_ms, EntryStub{});
 }
 
-Status InlineHook::RemoveBehindStub(uint32_t drain_timeout_ms, const EntryStub& stub) {
-  if (!impl_ || !impl_->installed) return Status::Ok();
-
-  auto& r = impl_->receipt;
+// Puts the original bytes back while they are still covered by this hook's own patch, and
+// closes admission to the detour. The trampoline stays for the calls that are inside.
+Status InlineHook::Impl::RestoreTarget() {
+  auto& r = receipt;
   bool owned = false;
   {
     PatchLock lock;  // Released before the drain, which waits for other threads.
@@ -717,21 +730,21 @@ Status InlineHook::RemoveBehindStub(uint32_t drain_timeout_ms, const EntryStub& 
     }
 
     std::vector<SuspendedThread> suspended;
-    if (impl_->suspend_threads) suspended = SuspendOtherThreads();
+    if (suspend_threads) suspended = SuspendOtherThreads();
 
     // A newer detour may still forward to us. Compare under the same suspension
     // as the write, without allocating or closing admission on a conflict.
     owned = std::memcmp(reinterpret_cast<const void*>(r.target), r.patched_bytes.data(),
                         r.patched_bytes.size()) == 0;
     if (owned) {
-      impl_->rundown.BeginRetire();
+      rundown.BeginRetire();
       std::memcpy(reinterpret_cast<void*>(r.target), r.original_bytes.data(),
                   r.original_bytes.size());
       FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<void*>(r.target),
                             r.original_bytes.size());
     }
 
-    if (impl_->suspend_threads) ResumeAndCloseThreads(suspended);
+    if (suspend_threads) ResumeAndCloseThreads(suspended);
 
     DWORD ignored = 0;
     VirtualProtect(reinterpret_cast<void*>(r.target), r.original_bytes.size(), old_protect,
@@ -744,7 +757,19 @@ Status InlineHook::RemoveBehindStub(uint32_t drain_timeout_ms, const EntryStub& 
     return r.last_status;
   }
   r.active = false;
-  impl_->installed = false;
+  installed = false;
+  return Status::Ok();
+}
+
+Status InlineHook::RemoveBehindStub(uint32_t drain_timeout_ms, const EntryStub& stub) {
+  if (!impl_ || (!impl_->installed && !impl_->alloc_page)) return Status::Ok();
+
+  auto& r = impl_->receipt;
+  // An earlier Remove may have put the bytes back and timed out after that. This one then
+  // only finishes it.
+  if (impl_->installed) {
+    if (const Status restored = impl_->RestoreTarget(); !restored) return restored;
+  }
 
   // Drain in-flight callbacks before freeing trampoline memory.
   const bool drained = impl_->rundown.WaitUntilDrained(drain_timeout_ms);

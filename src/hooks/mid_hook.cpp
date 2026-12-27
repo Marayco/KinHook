@@ -362,6 +362,8 @@ Status MidHook::Install(const MidHookConfig& config) {
   if (impl_ && impl_->inner.installed()) {
     return Status::Error(StatusCode::AlreadyHooked, "MidHook already installed: " + config.name);
   }
+  // Finish a removal that timed out, if its callbacks have left by now.
+  if (const Status removed = Remove(0); !removed) return removed;
   if (!config.target || !config.callback) {
     return Status::Error(StatusCode::InvalidArgument, "MidHook target and callback required");
   }
@@ -476,18 +478,7 @@ Status MidHook::Remove(uint32_t drain_timeout_ms) {
   const Status st = impl_->inner.RemoveBehindStub(drain_timeout_ms, stub);
   impl_->receipt = impl_->inner.Receipt();
   impl_->receipt.kind = HookKind::MidFunction;
-  if (!st) return st;
-
-  // Covers a second Remove() after the first one timed out: the inner hook is already
-  // off by then and returns at once.
-  if (impl_->stub_page &&
-      !WaitUntilIdle(stub.start, stub.end, 0, 0, stub.in_flight, drain_timeout_ms)) {
-    impl_->receipt.last_status = Status::Error(
-        StatusCode::Timeout,
-        "Mid-hook bytes restored, but a thread remained inside the stub; "
-        "stub retained to prevent use-after-free");
-    return impl_->receipt.last_status;
-  }
+  if (!st) return st;  // After a Timeout too: the stub is freed once the inner hook is done.
 
 #if defined(_M_X64) || defined(__x86_64__)
   if (impl_->unwind_registered && impl_->runtime_func) {

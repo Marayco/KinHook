@@ -47,8 +47,11 @@ class InlineHook {
   // retires/drains attached rundown, and releases trampoline storage.
   // If a later writer changed the patch, ForeignHookDetected leaves this
   // hook active. Keep it alive and retry after the later owner detaches.
+  // On Timeout the original bytes are back but a callback is still inside: call Remove again
+  // to finish. Until that returns Ok, Install refuses and the module must stay loaded.
   Status Remove(uint32_t drain_timeout_ms = 5000);
 
+  // False after a Timeout too. Only Remove returning Ok means that the removal is finished.
   bool installed() const noexcept;
   uintptr_t target() const noexcept;
   // Available from the first detour callback, including during Install.
@@ -78,6 +81,7 @@ class InlineHook {
     const volatile long* in_flight{nullptr};
   };
 
+  void Discard() noexcept;
   Status RemoveBehindStub(uint32_t drain_timeout_ms, const EntryStub& stub);
 
   struct Impl;

@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <new>
 #include <string>
 #include <thread>
 #include <vector>
@@ -15,11 +16,20 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <malloc.h>
 #include <unknwn.h>
 
 #include "kinhook/kinhook.hpp"
 
 using namespace kinhook;
+
+// A hook's rundown lives in over-aligned memory. Overwritten when it is freed, so that a test
+// notices when it is read or counted down after that.
+void operator delete(void* block, std::align_val_t align) noexcept {
+  if (!block) return;
+  std::memset(block, 0xDD, _aligned_msize(block, static_cast<size_t>(align), 0));
+  _aligned_free(block);
+}
 
 namespace {
 
@@ -927,6 +937,162 @@ void TestMidHookKeepsStubForLateCallback() {
   CHECK(HotTargetFn(10) == ((10 * 3 + 7) ^ 20));
 }
 
+// While that callback is inside, the hook does not install again, alone or in a group. Removing
+// it would then return Ok with the callback still there. It says so at once instead of waiting
+// for the callback a second time.
+void TestMidHookInstallAfterTimeout() {
+  hooks::MidHookConfig cfg;
+  cfg.name = "MidAfterTimeout";
+  cfg.target = reinterpret_cast<uintptr_t>(&HotTargetFn);
+  cfg.callback = &SlowMidCallback;
+  const auto check = [](const auto& install, const auto& remove) {
+    g_slow_mid_inside.store(false);
+    g_slow_mid_release.store(false);
+    CHECK(install().ok());
+    std::thread worker([] { HotTargetFn(10); });
+    while (!g_slow_mid_inside.load()) Sleep(1);
+    CHECK(remove(30).code == StatusCode::Timeout);
+    const ULONGLONG start = GetTickCount64();
+    CHECK(install().code == StatusCode::Timeout);
+    CHECK(GetTickCount64() - start < 3000);
+    CHECK(remove(30).code == StatusCode::Timeout);
+    g_slow_mid_release.store(true);
+    worker.join();
+    CHECK(install().ok());
+    CHECK(remove(5000).ok());
+  };
+  hooks::MidHook hook;
+  check([&] { return hook.Install(cfg); }, [&](uint32_t ms) { return hook.Remove(ms); });
+  hooks::HookGroup group("MidAfterTimeout");
+  group.AddMid(cfg);
+  check([&] { return group.Commit(); }, [&](uint32_t ms) { return group.Rollback(ms); });
+}
+
+std::atomic<hooks::InlineHook*> g_late_hook{nullptr};
+std::atomic<bool> g_late_inside{false};
+std::atomic<bool> g_late_release{false};
+
+int __cdecl DetourLate(int x) {
+  auto& hook = *g_late_hook.load();
+  const auto original = hook.Original<decltype(&HotTargetFn)>();
+  auto guard = hook.Rundown().TryEnter();
+  g_late_inside.store(true);
+  while (!g_late_release.load()) Sleep(1);
+  return original(x) + 1;
+}
+
+std::thread StartLateCall(int* result) {
+  g_late_inside.store(false);
+  g_late_release.store(false);
+  std::thread worker([result] { *result = HotTargetFn(10); });
+  while (!g_late_inside.load()) Sleep(1);
+  return worker;
+}
+
+// A removal that timed out says so until the callback has left, and then finishes. The late
+// callback runs on through the trampoline, also when the hook object is gone by then.
+void TestInlineRemoveAfterTimeout() {
+  constexpr int kPlain = (10 * 3 + 7) ^ 20;
+  hooks::InlineHookConfig cfg;
+  cfg.name = "LateInline";
+  cfg.target = reinterpret_cast<uintptr_t>(&HotTargetFn);
+  cfg.detour = reinterpret_cast<uintptr_t>(&DetourLate);
+  int result = 0;
+
+  hooks::InlineHook hook;
+  g_late_hook.store(&hook);
+  CHECK(hook.Install(cfg).ok());
+  std::thread worker = StartLateCall(&result);
+  CHECK(hook.Remove(30).code == StatusCode::Timeout);
+  CHECK(!hook.installed());
+  CHECK(HotTargetFn(10) == kPlain);
+  CHECK(hook.Remove(30).code == StatusCode::Timeout);
+  CHECK(hook.Install(cfg).code == StatusCode::Timeout);
+  CHECK(HotTargetFn(10) == kPlain);
+  g_late_release.store(true);
+  worker.join();
+  CHECK(result == kPlain + 1);
+  CHECK(hook.Remove().ok());
+  CHECK(hook.trampoline() == 0);
+
+  // Once the callback has left, the object installs again without another Remove.
+  CHECK(hook.Install(cfg).ok());
+  worker = StartLateCall(&result);
+  CHECK(hook.Remove(30).code == StatusCode::Timeout);
+  g_late_release.store(true);
+  worker.join();
+  CHECK(hook.Install(cfg).ok());
+  CHECK(HotTargetFn(10) == kPlain + 1);
+  CHECK(hook.Remove().ok());
+
+  // The hook object goes away with the callback still inside. What the callback leaves through
+  // stays.
+  auto* const lone = new hooks::InlineHook;
+  g_late_hook.store(lone);
+  CHECK(lone->Install(cfg).ok());
+  worker = StartLateCall(&result);
+  CHECK(lone->Remove(30).code == StatusCode::Timeout);
+  const lifecycle::CallbackRundown& rundown = lone->Rundown();
+  delete lone;
+  CHECK(rundown.InFlightCount() == 1);
+  g_late_release.store(true);
+  worker.join();
+  CHECK(rundown.InFlightCount() == 0);
+  CHECK(result == kPlain + 1);
+
+  // The same through a group.
+  {
+    hooks::HookGroup group("LateGroup");
+    hooks::InlineHook* const inner = group.AddInline(cfg);
+    g_late_hook.store(inner);
+    CHECK(group.Commit().ok());
+    worker = StartLateCall(&result);
+    CHECK(group.Rollback(30).code == StatusCode::Timeout);
+    CHECK(group.Rollback(30).code == StatusCode::Timeout);
+  }
+  CHECK(g_late_hook.load()->Rundown().InFlightCount() == 1);
+  g_late_release.store(true);
+  worker.join();
+  CHECK(result == kPlain + 1);
+  CHECK(g_late_hook.load()->Rundown().InFlightCount() == 0);
+  CHECK(HotTargetFn(10) == kPlain);
+}
+
+// A Commit that fails waits for a callback that came in while it was running.
+void TestGroupFailureWaitsForNewCallback() {
+  hooks::HookGroup group("FailsLate");
+  hooks::InlineHookConfig cfg;
+  cfg.target = reinterpret_cast<uintptr_t>(&HotTargetFn);
+  cfg.detour = reinterpret_cast<uintptr_t>(&DetourLate);
+  hooks::InlineHook* const hook = group.AddInline(cfg);
+  group.AddInline({});  // Not a valid hook.
+  g_late_hook.store(hook);
+  g_late_inside.store(false);
+  g_late_release.store(false);
+  std::thread caller([] {
+    while (!g_late_inside.load()) HotTargetFn(10);
+  });
+  std::thread releaser([] {
+    while (!g_late_inside.load()) Sleep(1);
+    Sleep(200);
+    g_late_release.store(true);
+  });
+  {
+    // The patch is written when its page is closed again.
+    ProtectWatch watch([](LPVOID address, DWORD protect) {
+      if (address != reinterpret_cast<LPVOID>(&HotTargetFn)) return;
+      while (protect != PAGE_EXECUTE_READWRITE && !g_late_inside.load()) Sleep(1);
+    });
+    const Status st = group.Commit();
+    CHECK(st.code == StatusCode::InvalidArgument);
+    CHECK(st.detail.find("cleanup also failed") == std::string::npos);
+    CHECK(hook->trampoline() == 0);
+  }
+  g_late_inside.store(true);
+  caller.join();
+  releaser.join();
+}
+
 static hooks::InlineHook g_di_get_state_hook;
 static std::atomic<int> g_di_get_state_hits{0};
 using DiDevGetStateFn = HRESULT(STDMETHODCALLTYPE*)(void*, DWORD, LPVOID);
@@ -1303,6 +1469,9 @@ int main(int argc, char** argv) {
   TestIndirectRipJmpStubAndWinApiHook();
   TestMidHookSehAndHotMultiThreadStress();
   TestMidHookKeepsStubForLateCallback();
+  TestMidHookInstallAfterTimeout();
+  TestInlineRemoveAfterTimeout();
+  TestGroupFailureWaitsForNewCallback();
   TestDirectInput8InlineMethodHook();
   TestFindVTablesBySlot();
   TestPatchBoundariesAndBranchPrefixes();
