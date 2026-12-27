@@ -86,8 +86,8 @@ This builds `kinhook.lib` for x64 and x86 and runs the three test programs on ea
 <summary>What the tests cover</summary>
 
 - `test_handoff_lease` (42 checks on x64 and x86): competing owners, all six schedules of engine writes during a handoff plus two negative controls, release ordering, release from inside a callback, stale generations and restore faults.
-- `test_hooks_native` (192 checks on x64, 115 on x86): chained inline and IAT removal in both orders, prefixed branches, mixed page protection, named group failures, live detours with RIP-relative relocation and `jmp [rip]` thunks, x64 detours when all nearby memory is reserved, far patches, foreign-hook detection, mid-function register preservation under hot attach and remove, shadow vtables, `FindVTablesBySlot`, a live `dinput8` vtable hook, group rollback and retry, and 8-thread rundown.
-- `test_interventions` (113 checks on x64 and x86): demand leases including two threads crossing at once, observation channels, sample barriers, call scopes, safe-point queues, batched safe reads, module lookups, and live input and cursor leases on `user32`.
+- `test_hooks_native` (345 checks on x64, 268 on x86): chained inline and IAT removal in both orders, prefixed branches, mixed page protection, named group failures, live detours with RIP-relative relocation and `jmp [rip]` thunks, x64 detours when all nearby memory is reserved, far patches, foreign-hook detection, mid-function register preservation under hot attach and remove, shadow vtables, `FindVTablesBySlot`, a live `dinput8` vtable hook, group rollback and retry, 8-thread rundown, patches from two threads in one page, targets that change during an install, calls that arrive during or outlast a removal, and a removal at process exit.
+- `test_interventions` (174 checks on x64 and x86): demand leases including two threads crossing at once, observation channels, sample barriers, call scopes, safe-point queues, batched safe reads, module lookups, and live input and cursor leases on `user32`, also with another hook on top.
 
 </details>
 

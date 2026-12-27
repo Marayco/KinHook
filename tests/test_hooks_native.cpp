@@ -1349,7 +1349,9 @@ extern "C" PIMAGE_TLS_CALLBACK g_exit_callback = &RemoveAtExit;
 // A streamed game can leave no free allocation block near its image. Reserve every
 // free block within the former 0x70000000 search window and require the detour to
 // install from the remainder of the rel32 window, then run and remove cleanly.
-__declspec(noinline) int TargetCrowded(int a, int b) {
+// Static, because a debug link routes the address of an external function through a jump, which
+// counts as a foreign patch.
+static __declspec(noinline) int TargetCrowded(int a, int b) {
   volatile int bias = 9;
   return a - b + bias;
 }
