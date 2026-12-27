@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <string>
 
@@ -40,12 +41,14 @@ class IatHook {
   Status Remove();
 
   bool installed() const noexcept { return installed_; }
-  uintptr_t original() const noexcept { return original_; }
+  // Available from the first detour callback, including during Install, and kept after
+  // Remove for a call that is still inside the detour.
+  uintptr_t original() const noexcept { return original_.load(std::memory_order_acquire); }
   uintptr_t slot_address() const noexcept { return slot_address_; }
 
   template <typename Fn>
   Fn Original() const noexcept {
-    return reinterpret_cast<Fn>(original_);
+    return reinterpret_cast<Fn>(original());
   }
 
   const HookReceipt& Receipt() const noexcept { return receipt_; }
@@ -53,7 +56,7 @@ class IatHook {
  private:
   bool installed_{false};
   uintptr_t slot_address_{0};
-  uintptr_t original_{0};
+  std::atomic<uintptr_t> original_{0};
   uintptr_t previous_slot_value_{0};
   HookReceipt receipt_;
 };

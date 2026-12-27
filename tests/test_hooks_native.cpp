@@ -332,6 +332,67 @@ void TestIatOwnerOrder() {
   CHECK(*reinterpret_cast<const uintptr_t*>(first->slot_address()) == first->original());
 }
 
+// The library reaches VirtualProtect through this program's import table. Hooking that entry
+// lets a test act at the exact moment a patch is written, which timing alone cannot hit.
+using VirtualProtectFn = BOOL(WINAPI*)(LPVOID, SIZE_T, DWORD, PDWORD);
+VirtualProtectFn g_protect_original = nullptr;
+void (*g_on_protect)(LPVOID address, DWORD protect) = nullptr;
+
+BOOL WINAPI DetourVirtualProtect(LPVOID address, SIZE_T size, DWORD protect, PDWORD old) {
+  const BOOL ok = g_protect_original(address, size, protect, old);
+  if (ok && g_on_protect) g_on_protect(address, protect);
+  return ok;
+}
+
+struct ProtectWatch {
+  explicit ProtectWatch(void (*on_protect)(LPVOID, DWORD)) {
+    g_protect_original = &VirtualProtect;
+    hooks::IatHookConfig cfg;
+    cfg.name = "ProtectWatch";
+    cfg.import_dll = "kernel32.dll";
+    cfg.import_function = "VirtualProtect";
+    cfg.detour = reinterpret_cast<uintptr_t>(&DetourVirtualProtect);
+    CHECK(hook.Install(cfg).ok());
+    g_on_protect = on_protect;
+  }
+  ~ProtectWatch() {
+    g_on_protect = nullptr;
+    CHECK(hook.Remove().ok());
+  }
+  hooks::IatHook hook;
+};
+
+hooks::IatHook g_early_clock;
+std::atomic<int> g_early_clock_calls{0};
+std::atomic<bool> g_early_clock_missing{false};
+ULONGLONG WINAPI EarlyClock() {
+  g_early_clock_calls.fetch_add(1);
+  const auto original = g_early_clock.Original<ULONGLONG(WINAPI*)()>();
+  if (!original) g_early_clock_missing.store(true);
+  return original ? original() : 0;
+}
+
+// Another thread can call the import as soon as the slot is switched, before Install returns.
+void TestIatOriginalDuringInstall() {
+  for (const bool resolve_export : {false, true}) {
+    g_early_clock_calls.store(0);
+    {
+      ProtectWatch watch([](LPVOID, DWORD) { ReadImportedClock(); });
+      hooks::IatHookConfig cfg;
+      cfg.name = "EarlyClock";
+      cfg.import_dll = "kernel32.dll";
+      cfg.import_function = "GetTickCount64";
+      cfg.detour = reinterpret_cast<uintptr_t>(&EarlyClock);
+      cfg.resolve_real_export_on_handoff = resolve_export;
+      CHECK(g_early_clock.Install(cfg).ok());
+    }
+    CHECK(g_early_clock_calls.load() > 0);
+    CHECK(!g_early_clock_missing.load());
+    CHECK(g_early_clock.Remove().ok());
+  }
+  CHECK(ReadImportedClock() != 0);
+}
+
 void TestHookGroupAtomicRollback() {
   hooks::HookGroup grp("RollbackGroup");
   grp.AddPreimage({"BadPreimage", reinterpret_cast<uintptr_t>(&TargetMul), "DE AD BE EF"});
@@ -1013,6 +1074,7 @@ int main() {
   TestHookGroupRetryAfterAllocationFailure();
 #endif
   TestIatOwnerOrder();
+  TestIatOriginalDuringInstall();
   std::printf("test_hooks_native (%s): %d checks, %d failures\n",
               kCurrentArch == Architecture::X64 ? "x64" : "x86", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
