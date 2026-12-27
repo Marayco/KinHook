@@ -35,6 +35,7 @@ InlineHook* HookGroup::AddInline(const InlineHookConfig& config) {
   InlineEntry e;
   e.config = config;
   e.hook = std::make_unique<InlineHook>();
+  e.hook->SetTarget(config.target);
   InlineHook* ptr = e.hook.get();
   inline_entries_.push_back(std::move(e));
   return ptr;

@@ -16,6 +16,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <intrin.h>
 #include <malloc.h>
 #include <unknwn.h>
 
@@ -67,10 +68,10 @@ int DetourSecondObserver(int a, int b) {
 }
 
 int DetourAdd(int a, int b) {
-  auto guard = g_add_hook.Rundown().TryEnter();
-  if (!guard) return g_add_hook.Original<decltype(&TargetAdd)>()(a, b);
+  auto call = g_add_hook.Enter<decltype(&TargetAdd)>();
+  if (!call) return call.original(a, b);
   g_add_calls.fetch_add(1, std::memory_order_relaxed);
-  return g_add_hook.Original<decltype(&TargetAdd)>()(a, b) + 100;
+  return call.original(a, b) + 100;
 }
 
 void TestInlineHookAndReceiptTamper() {
@@ -1093,6 +1094,147 @@ void TestGroupFailureWaitsForNewCallback() {
   releaser.join();
 }
 
+hooks::InlineHook g_entry_hook;
+
+int __cdecl DetourLateEntry(int x) {
+  g_late_inside.store(true);
+  while (!g_late_release.load()) Sleep(1);
+  auto call = g_entry_hook.Enter<decltype(&HotTargetFn)>();
+  return call ? call.original(x) + 1 : call.original(x);
+}
+
+int __cdecl DetourHot(int x) {
+  auto call = g_entry_hook.Enter<decltype(&HotTargetFn)>();
+  return call ? call.original(x) + 1 : call.original(x);
+}
+
+// A thread can be in the detour before it has entered the rundown. Remove cannot see it, so
+// the call has to find its way on after the trampoline is gone.
+void TestInlineCallEntersAfterRemove() {
+  constexpr int kPlain = (10 * 3 + 7) ^ 20;
+  hooks::InlineHookConfig cfg;
+  cfg.name = "LateEntry";
+  cfg.target = reinterpret_cast<uintptr_t>(&HotTargetFn);
+  cfg.detour = reinterpret_cast<uintptr_t>(&DetourLateEntry);
+  for (const bool suspend : {true, false}) {
+    cfg.suspend_threads = suspend;
+    int result = 0;
+    CHECK(g_entry_hook.Install(cfg).ok());
+    std::thread worker = StartLateCall(&result);
+    CHECK(g_entry_hook.Remove().ok());
+    g_late_release.store(true);
+    worker.join();
+    CHECK(result == kPlain);
+
+    // Installed again meanwhile: the call belongs to the new installation.
+    CHECK(g_entry_hook.Install(cfg).ok());
+    worker = StartLateCall(&result);
+    CHECK(g_entry_hook.Remove().ok());
+    CHECK(g_entry_hook.Install(cfg).ok());
+    g_late_release.store(true);
+    worker.join();
+    CHECK(result == kPlain + 1);
+    CHECK(g_entry_hook.Remove().ok());
+  }
+
+  std::atomic<bool> stop{false};
+  std::atomic<int> wrong{0};
+  std::atomic<int> hooked{0};
+  std::vector<std::thread> workers;
+  for (int t = 0; t < 4; ++t) {
+    workers.emplace_back([&] {
+      while (!stop.load(std::memory_order_relaxed)) {
+        const int r = HotTargetFn(10);
+        if (r == kPlain + 1) hooked.fetch_add(1, std::memory_order_relaxed);
+        else if (r != kPlain) wrong.fetch_add(1, std::memory_order_relaxed);
+      }
+    });
+  }
+  cfg.suspend_threads = true;
+  cfg.detour = reinterpret_cast<uintptr_t>(&DetourHot);
+  int cycles = 0;
+  for (int i = 0; i < 20; ++i) {
+    if (!g_entry_hook.Install(cfg).ok()) break;
+    Sleep(1);
+    if (!g_entry_hook.Remove().ok()) break;
+    ++cycles;
+  }
+  stop.store(true);
+  for (auto& w : workers) w.join();
+  CHECK(cycles == 20);
+  CHECK(hooked.load() > 0);
+  CHECK(wrong.load() == 0);
+}
+
+constexpr DWORD kTrapFlag = 0x100;
+hooks::InlineHookConfig g_step_config;
+std::atomic<int> g_steps_left{0};
+std::atomic<bool> g_stepping{false};
+
+LONG CALLBACK InstallAtStep(EXCEPTION_POINTERS* info) {
+  if (info->ExceptionRecord->ExceptionCode != EXCEPTION_SINGLE_STEP) {
+    return EXCEPTION_CONTINUE_SEARCH;
+  }
+  if (g_stepping.load()) {
+    if (g_steps_left.fetch_sub(1) == 1) {
+      g_entry_hook.Install(g_step_config);
+    } else {
+      info->ContextRecord->EFlags |= kTrapFlag;
+    }
+  }
+  return EXCEPTION_CONTINUE_EXECUTION;
+}
+
+// Enter is called with the hook off, and the hook is installed again after the first
+// instruction, then after the second, and so on. Wherever that is, a call that was given the
+// trampoline is one that Remove waits for.
+void TestInlineInstallInsideEnter() {
+  using Fn = decltype(&HotTargetFn);
+  g_step_config.name = "InsideEnter";
+  g_step_config.target = reinterpret_cast<uintptr_t>(&HotTargetFn);
+  g_step_config.detour = reinterpret_cast<uintptr_t>(&DetourHot);
+  g_step_config.suspend_threads = false;
+  CHECK(g_entry_hook.Install(g_step_config).ok());
+  CHECK(g_entry_hook.Remove().ok());
+
+  void* const handler = AddVectoredExceptionHandler(1, &InstallAtStep);
+  int wrong = 0;
+  int kept = 0;
+  int refused = 0;
+  for (int step = 1;; ++step) {
+    g_steps_left.store(step);
+    g_stepping.store(true);
+    __writeeflags(__readeflags() | kTrapFlag);
+    {
+      auto call = g_entry_hook.Enter<Fn>();
+      g_stepping.store(false);
+      if (g_steps_left.load() > 0) break;
+      if (!g_entry_hook.installed()) ++wrong;
+      if (call.original == g_entry_hook.Original<Fn>()) {
+        ++kept;
+        if (g_entry_hook.Remove(0).code != StatusCode::Timeout) ++wrong;
+      } else {
+        ++refused;
+        if (call || call.original != &HotTargetFn) ++wrong;
+      }
+    }
+    if (!g_entry_hook.Remove().ok()) ++wrong;
+  }
+  RemoveVectoredExceptionHandler(handler);
+  CHECK(wrong == 0);
+  CHECK(kept > 0 && refused > 0);
+
+  // The owner can close the rundown while the patch is in. The target would lead back here.
+  CHECK(g_entry_hook.Install(g_step_config).ok());
+  g_entry_hook.Rundown().BeginRetire();
+  {
+    auto call = g_entry_hook.Enter<Fn>();
+    CHECK(!call && call.original == g_entry_hook.Original<Fn>());
+    CHECK(g_entry_hook.Remove(0).code == StatusCode::Timeout);
+  }
+  CHECK(g_entry_hook.Remove().ok());
+}
+
 static hooks::InlineHook g_di_get_state_hook;
 static std::atomic<int> g_di_get_state_hits{0};
 using DiDevGetStateFn = HRESULT(STDMETHODCALLTYPE*)(void*, DWORD, LPVOID);
@@ -1472,6 +1614,8 @@ int main(int argc, char** argv) {
   TestMidHookInstallAfterTimeout();
   TestInlineRemoveAfterTimeout();
   TestGroupFailureWaitsForNewCallback();
+  TestInlineCallEntersAfterRemove();
+  TestInlineInstallInsideEnter();
   TestDirectInput8InlineMethodHook();
   TestFindVTablesBySlot();
   TestPatchBoundariesAndBranchPrefixes();

@@ -52,6 +52,7 @@ thread_local int t_bypass_depth = 0;
 
 std::mutex g_ctrl_mutex;
 std::unique_ptr<hooks::HookGroup> g_group;
+std::unique_ptr<hooks::HookGroup> g_removed_group;
 DemandRegistry g_demand("input_isolation");
 DemandRegistry::TransitionFn g_user_transition;
 
@@ -178,15 +179,14 @@ bool IsPulseActiveForTargetCaller(int* out_vkey) noexcept {
 
 UINT WINAPI DetourGetRawInputData(HRAWINPUT hRawInput, UINT uiCommand, LPVOID pData,
                                   PUINT pcbSize, UINT cbSizeHeader) {
-  auto orig = g_get_raw_input_data->Original<GetRawInputDataFn>();
-  auto r = g_get_raw_input_data->Rundown().TryEnter();
+  auto call = g_get_raw_input_data->Enter<GetRawInputDataFn>();
   lifecycle::ReentrancyGuard<InputReentrancyTag> guard;
 
   // Service synthetic in-process WM_INPUT packets before delegating to user32!
   const auto hraw_addr = reinterpret_cast<uintptr_t>(hRawInput);
   const auto ring_begin = reinterpret_cast<uintptr_t>(&g_synth_raw_ring[0]);
   const auto ring_end = reinterpret_cast<uintptr_t>(&g_synth_raw_ring[kSynthRawRingSize]);
-  if (r && guard && hraw_addr >= ring_begin && hraw_addr < ring_end &&
+  if (call && guard && hraw_addr >= ring_begin && hraw_addr < ring_end &&
       ((hraw_addr - ring_begin) % sizeof(RAWINPUT)) == 0 &&
       (uiCommand == RID_INPUT || uiCommand == RID_HEADER)) {
     if (!pcbSize || cbSizeHeader != sizeof(RAWINPUTHEADER)) {
@@ -213,8 +213,8 @@ UINT WINAPI DetourGetRawInputData(HRAWINPUT hRawInput, UINT uiCommand, LPVOID pD
     return need;
   }
 
-  const UINT ret = orig(hRawInput, uiCommand, pData, pcbSize, cbSizeHeader);
-  if (!r || !guard) return ret;
+  const UINT ret = call.original(hRawInput, uiCommand, pData, pcbSize, cbSizeHeader);
+  if (!call || !guard) return ret;
 
   void* ret_addr = _ReturnAddress();
   const bool is_target = IsTargetModuleCaller(ret_addr);
@@ -265,11 +265,10 @@ UINT WINAPI DetourGetRawInputData(HRAWINPUT hRawInput, UINT uiCommand, LPVOID pD
 }
 
 UINT WINAPI DetourGetRawInputBuffer(PRAWINPUT pData, PUINT pcbSize, UINT cbSizeHeader) {
-  auto orig = g_get_raw_input_buffer->Original<GetRawInputBufferFn>();
-  auto r = g_get_raw_input_buffer->Rundown().TryEnter();
+  auto call = g_get_raw_input_buffer->Enter<GetRawInputBufferFn>();
   lifecycle::ReentrancyGuard<InputReentrancyTag> guard;
-  const UINT ret = orig(pData, pcbSize, cbSizeHeader);
-  if (r && guard && ret != static_cast<UINT>(-1) && ret > 0 &&
+  const UINT ret = call.original(pData, pcbSize, cbSizeHeader);
+  if (call && guard && ret != static_cast<UINT>(-1) && ret > 0 &&
       IsTargetModuleCaller(_ReturnAddress())) {
     g_raw_input_calls.fetch_add(1, std::memory_order_relaxed);
     if (pData && g_demand.IsDemanded()) {
@@ -281,10 +280,9 @@ UINT WINAPI DetourGetRawInputBuffer(PRAWINPUT pData, PUINT pcbSize, UINT cbSizeH
 }
 
 SHORT WINAPI DetourGetAsyncKeyState(int vKey) {
-  auto orig = g_get_async_key_state->Original<GetAsyncKeyStateFn>();
-  auto r = g_get_async_key_state->Rundown().TryEnter();
+  auto call = g_get_async_key_state->Enter<GetAsyncKeyStateFn>();
   lifecycle::ReentrancyGuard<InputReentrancyTag> guard;
-  if (r && guard) {
+  if (call && guard) {
     void* ret_addr = _ReturnAddress();
     if (IsTargetModuleCaller(ret_addr)) {
       g_key_state_calls.fetch_add(1, std::memory_order_relaxed);
@@ -299,14 +297,13 @@ SHORT WINAPI DetourGetAsyncKeyState(int vKey) {
       }
     }
   }
-  return orig(vKey);
+  return call.original(vKey);
 }
 
 SHORT WINAPI DetourGetKeyState(int nVirtKey) {
-  auto orig = g_get_key_state->Original<GetKeyStateFn>();
-  auto r = g_get_key_state->Rundown().TryEnter();
+  auto call = g_get_key_state->Enter<GetKeyStateFn>();
   lifecycle::ReentrancyGuard<InputReentrancyTag> guard;
-  if (r && guard) {
+  if (call && guard) {
     void* ret_addr = _ReturnAddress();
     if (IsTargetModuleCaller(ret_addr)) {
       g_key_state_calls.fetch_add(1, std::memory_order_relaxed);
@@ -321,14 +318,13 @@ SHORT WINAPI DetourGetKeyState(int nVirtKey) {
       }
     }
   }
-  return orig(nVirtKey);
+  return call.original(nVirtKey);
 }
 
 BOOL WINAPI DetourGetKeyboardState(PBYTE lpKeyState) {
-  auto orig = g_get_keyboard_state->Original<GetKeyboardStateFn>();
-  auto r = g_get_keyboard_state->Rundown().TryEnter();
+  auto call = g_get_keyboard_state->Enter<GetKeyboardStateFn>();
   lifecycle::ReentrancyGuard<InputReentrancyTag> guard;
-  if (r && guard && lpKeyState) {
+  if (call && guard && lpKeyState) {
     void* ret_addr = _ReturnAddress();
     if (IsTargetModuleCaller(ret_addr)) {
       g_key_state_calls.fetch_add(1, std::memory_order_relaxed);
@@ -337,7 +333,7 @@ BOOL WINAPI DetourGetKeyboardState(PBYTE lpKeyState) {
         g_key_state_suppressed.fetch_add(1, std::memory_order_relaxed);
         return TRUE;
       }
-      const BOOL ok = orig(lpKeyState);
+      const BOOL ok = call.original(lpKeyState);
       int pv = 0;
       if (ok && IsPulseActiveForTargetCaller(&pv) && pv >= 0 && pv < 256) {
         lpKeyState[pv] |= 0x80;
@@ -346,16 +342,15 @@ BOOL WINAPI DetourGetKeyboardState(PBYTE lpKeyState) {
       return ok;
     }
   }
-  return orig(lpKeyState);
+  return call.original(lpKeyState);
 }
 
 template <size_t Slot>
 DWORD WINAPI DetourXInputGetState(DWORD dwUserIndex, XInputStateAbi* pState) {
-  auto orig = g_xinput_hooks[Slot]->Original<XInputGetStateFn>();
-  auto r = g_xinput_hooks[Slot]->Rundown().TryEnter();
+  auto call = g_xinput_hooks[Slot]->Enter<XInputGetStateFn>();
   lifecycle::ReentrancyGuard<InputReentrancyTag> guard;
-  const DWORD ret = orig(dwUserIndex, pState);
-  if (r && guard && IsTargetModuleCaller(_ReturnAddress())) {
+  const DWORD ret = call.original(dwUserIndex, pState);
+  if (call && guard && IsTargetModuleCaller(_ReturnAddress())) {
     g_xinput_calls.fetch_add(1, std::memory_order_relaxed);
     if (ret == ERROR_SUCCESS && pState && g_demand.IsDemanded()) {
       std::memset(&pState->Gamepad, 0, sizeof(pState->Gamepad));
@@ -382,13 +377,8 @@ Status RemoveHooks(uint32_t drain_timeout_ms) {
   if (!g_group) return Status::Ok();
   const Status st = g_group->Rollback(drain_timeout_ms);
   if (!st) return st;
-  g_group.reset();
-  g_get_raw_input_data = nullptr;
-  g_get_raw_input_buffer = nullptr;
-  g_get_async_key_state = nullptr;
-  g_get_key_state = nullptr;
-  g_get_keyboard_state = nullptr;
-  for (auto*& h : g_xinput_hooks) h = nullptr;
+  // The hooks are off, but a call can still be on its way into a detour.
+  g_removed_group = std::move(g_group);
   return st;
 }
 

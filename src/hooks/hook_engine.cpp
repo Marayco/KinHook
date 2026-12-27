@@ -492,13 +492,18 @@ Status BuildRelocatedTrampoline(uintptr_t target, const TargetBytes& src_buf,
 
 struct InlineHook::Impl {
   std::atomic<uintptr_t> original{0};
+  std::atomic<uintptr_t> target{0};
   bool installed{false};
   void* alloc_page{nullptr};
   size_t alloc_size{0};
   HookReceipt receipt;
   lifecycle::CallbackRundown rundown;
+  // Open while the patch is in. It counts the calls that `rundown` refuses and that still need
+  // the trampoline: the hook was installed again a moment ago, or the owner closed `rundown`.
+  lifecycle::CallbackRundown refused;
   bool suspend_threads{true};
 
+  Impl() { refused.BeginRetire(); }
   Status RestoreTarget();
 };
 
@@ -648,7 +653,6 @@ Status InlineHook::Install(const InlineHookConfig& config) {
   receipt.last_status = success;
 
   if (!impl_) impl_ = std::make_unique<Impl>();
-  impl_->rundown.Reset();
   // Switch page protection, suspend threads, fix IPs, write patch, flush icache.
   PatchLock lock;
   DWORD old_protect = 0;
@@ -678,7 +682,11 @@ Status InlineHook::Install(const InlineHookConfig& config) {
     // A detour can run before Install returns. Publish the callable original
     // before routing any caller into the detour, independently of receipt creation.
     FlushInstructionCache(GetCurrentProcess(), page, kPageAlloc);
+    // Admission opens after it, for a thread that is still in the detour from last time.
     impl_->original.store(tramp_base, std::memory_order_release);
+    impl_->target.store(config.target, std::memory_order_release);
+    impl_->refused.Reset();
+    impl_->rundown.Reset();
     std::memcpy(reinterpret_cast<void*>(config.target), patch_bytes.data(), patch_bytes.size());
     FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<void*>(config.target),
                           patch_bytes.size());
@@ -737,11 +745,14 @@ Status InlineHook::Impl::RestoreTarget() {
     owned = std::memcmp(reinterpret_cast<const void*>(r.target), r.patched_bytes.data(),
                         r.patched_bytes.size()) == 0;
     if (owned) {
-      rundown.BeginRetire();
       std::memcpy(reinterpret_cast<void*>(r.target), r.original_bytes.data(),
                   r.original_bytes.size());
       FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<void*>(r.target),
                             r.original_bytes.size());
+      // After the bytes, also for a hook that does not stop the threads: a call that both
+      // refuse goes to the target.
+      rundown.BeginRetire();
+      refused.BeginRetire();
     }
 
     if (suspend_threads) ResumeAndCloseThreads(suspended);
@@ -772,7 +783,8 @@ Status InlineHook::RemoveBehindStub(uint32_t drain_timeout_ms, const EntryStub& 
   }
 
   // Drain in-flight callbacks before freeing trampoline memory.
-  const bool drained = impl_->rundown.WaitUntilDrained(drain_timeout_ms);
+  const bool drained = impl_->rundown.WaitUntilDrained(drain_timeout_ms) &&
+                       impl_->refused.WaitUntilDrained(drain_timeout_ms);
   if (!drained) {
     // Keep trampoline allocated to prevent UAF if a callback is still stuck!
     r.last_status = Status::Error(StatusCode::Timeout,
@@ -849,6 +861,24 @@ bool InlineHook::installed() const noexcept { return impl_ && impl_->installed; 
 uintptr_t InlineHook::target() const noexcept { return impl_ ? impl_->receipt.target : 0; }
 uintptr_t InlineHook::trampoline() const noexcept {
   return impl_ ? impl_->original.load(std::memory_order_acquire) : 0;
+}
+
+void InlineHook::SetTarget(uintptr_t target) {
+  if (!impl_) impl_ = std::make_unique<Impl>();
+  impl_->target.store(target, std::memory_order_release);
+  impl_->rundown.BeginRetire();
+}
+
+// The trampoline is only given out with a guard, taken before the address is read, so Remove
+// cannot free it. The target needs none. If the hook was installed again meanwhile, the target
+// leads back to the detour and that call counts.
+uintptr_t InlineHook::EnterDetour(lifecycle::CallbackRundown::Guard* guard,
+                                  bool* admitted) noexcept {
+  if (!impl_) return 0;
+  *guard = impl_->rundown.TryEnter();
+  *admitted = guard->engaged();
+  if (!*admitted) *guard = impl_->refused.TryEnter();
+  return (*guard ? impl_->original : impl_->target).load(std::memory_order_acquire);
 }
 
 const HookReceipt& InlineHook::Receipt() const noexcept {
