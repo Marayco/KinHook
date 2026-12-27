@@ -151,6 +151,8 @@ bool AddrInList(const AtomicRange* spans, const std::atomic<size_t>& count_atom,
 
 // Lock-free, zero-allocation hot-path caller provenance filter.
 bool IsTargetModuleCaller(void* ret_addr) noexcept {
+  // After a Shutdown that could not take the hooks out, every call passes.
+  if (!g_installed.load(std::memory_order_acquire)) return false;
   if (t_bypass_depth > 0 || !ret_addr) return false;
   const auto addr = reinterpret_cast<uintptr_t>(ret_addr);
   if (AddrInList(g_exempt_spans, g_exempt_count, addr)) return false;
@@ -374,6 +376,22 @@ void* XInputDetourForSlot(size_t slot) noexcept {
   }
 }
 
+// If a hook cannot be taken out, calls still reach the detours, so all of them stay and pass
+// the calls on until a later attempt succeeds. Needs g_ctrl_mutex.
+Status RemoveHooks(uint32_t drain_timeout_ms) {
+  if (!g_group) return Status::Ok();
+  const Status st = g_group->Rollback(drain_timeout_ms);
+  if (!st) return st;
+  g_group.reset();
+  g_get_raw_input_data = nullptr;
+  g_get_raw_input_buffer = nullptr;
+  g_get_async_key_state = nullptr;
+  g_get_key_state = nullptr;
+  g_get_keyboard_state = nullptr;
+  for (auto*& h : g_xinput_hooks) h = nullptr;
+  return st;
+}
+
 }  // namespace
 
 InputIsolationController::ScopedBypass::ScopedBypass() noexcept { ++t_bypass_depth; }
@@ -384,6 +402,7 @@ Status InputIsolationController::Install(const InputIsolationConfig& cfg) {
   if (g_installed.load(std::memory_order_acquire)) {
     return Status::Ok("InputIsolationController already installed");
   }
+  if (const Status left = RemoveHooks(2000); !left) return left;
 
   g_filter_mode.store(static_cast<uint8_t>(cfg.filter_mode), std::memory_order_relaxed);
   g_allow_key_releases.store(cfg.allow_key_releases, std::memory_order_relaxed);
@@ -405,12 +424,6 @@ Status InputIsolationController::Install(const InputIsolationConfig& cfg) {
   }
 
   g_group = std::make_unique<hooks::HookGroup>("InputIsolationLease");
-  g_get_raw_input_data = nullptr;
-  g_get_raw_input_buffer = nullptr;
-  g_get_async_key_state = nullptr;
-  g_get_key_state = nullptr;
-  g_get_keyboard_state = nullptr;
-  for (auto*& h : g_xinput_hooks) h = nullptr;
 
   auto add_api = [&](HMODULE mod, const char* sym, void* detour,
                      const std::string& label) -> hooks::InlineHook* {
@@ -494,7 +507,7 @@ Status InputIsolationController::Install(const InputIsolationConfig& cfg) {
 
   const Status st = g_group->Commit();
   if (!st) {
-    g_group.reset();
+    RemoveHooks(0);
     return st;
   }
 
@@ -504,23 +517,12 @@ Status InputIsolationController::Install(const InputIsolationConfig& cfg) {
 
 Status InputIsolationController::Shutdown(uint32_t drain_timeout_ms) {
   std::lock_guard<std::mutex> lk(g_ctrl_mutex);
-  if (!g_installed.exchange(false, std::memory_order_acq_rel)) {
+  if (!g_installed.exchange(false, std::memory_order_acq_rel) && !g_group) {
     return Status::Ok("InputIsolationController already stopped");
   }
   g_user_transition = {};
   g_demand.SetTransitionCallback({});
-  Status st = Status::Ok();
-  if (g_group) {
-    st = g_group->Rollback(drain_timeout_ms);
-    g_group.reset();
-  }
-  g_get_raw_input_data = nullptr;
-  g_get_raw_input_buffer = nullptr;
-  g_get_async_key_state = nullptr;
-  g_get_key_state = nullptr;
-  g_get_keyboard_state = nullptr;
-  for (auto*& h : g_xinput_hooks) h = nullptr;
-  return st;
+  return RemoveHooks(drain_timeout_ms);
 }
 
 bool InputIsolationController::AddTargetModule(uintptr_t module_base) {

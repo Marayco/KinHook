@@ -84,6 +84,8 @@ bool AddrInList(const AtomicRange* spans, const std::atomic<size_t>& count_atom,
 }
 
 bool ShouldSuppressCaller(void* ret_addr) noexcept {
+  // After a Shutdown that could not take the hooks out, every call passes.
+  if (!g_installed.load(std::memory_order_acquire)) return false;
   if (!g_demand.IsDemanded() || t_cursor_bypass > 0 || !ret_addr) return false;
   const auto addr = reinterpret_cast<uintptr_t>(ret_addr);
   if (AddrInList(g_exempt_spans, g_exempt_count, addr)) return false;
@@ -165,6 +167,20 @@ void CallOrigSetCursor(HCURSOR h) noexcept {
   }
 }
 
+// If a hook cannot be taken out, calls still reach the detours, so all of them stay and pass
+// the calls on until a later attempt succeeds. Needs g_cursor_mutex.
+Status RemoveHooks(uint32_t drain_timeout_ms) {
+  if (!g_group) return Status::Ok();
+  const Status st = g_group->Rollback(drain_timeout_ms);
+  if (!st) return st;
+  g_group.reset();
+  g_set_cursor_pos = nullptr;
+  g_clip_cursor = nullptr;
+  g_set_cursor = nullptr;
+  g_show_cursor = nullptr;
+  return st;
+}
+
 }  // namespace
 
 CursorLeaseController::ScopedBypass::ScopedBypass() noexcept { ++t_cursor_bypass; }
@@ -175,6 +191,7 @@ Status CursorLeaseController::Install(const CursorLeaseConfig& cfg) {
   if (g_installed.load(std::memory_order_acquire)) {
     return Status::Ok("CursorLeaseController already installed");
   }
+  if (const Status left = RemoveHooks(2000); !left) return left;
 
   g_filter_mode.store(static_cast<uint8_t>(cfg.filter_mode), std::memory_order_relaxed);
   g_target_count.store(0, std::memory_order_release);
@@ -225,11 +242,7 @@ Status CursorLeaseController::Install(const CursorLeaseConfig& cfg) {
 
   const Status st = g_group->Commit();
   if (!st) {
-    g_group.reset();
-    g_set_cursor_pos = nullptr;
-    g_clip_cursor = nullptr;
-    g_set_cursor = nullptr;
-    g_show_cursor = nullptr;
+    RemoveHooks(0);
     return st;
   }
 
@@ -239,20 +252,11 @@ Status CursorLeaseController::Install(const CursorLeaseConfig& cfg) {
 
 Status CursorLeaseController::Shutdown(uint32_t drain_timeout_ms) {
   std::lock_guard<std::mutex> lk(g_cursor_mutex);
-  if (!g_installed.exchange(false, std::memory_order_acq_rel)) {
+  if (!g_installed.exchange(false, std::memory_order_acq_rel) && !g_group) {
     return Status::Ok("CursorLeaseController already stopped");
   }
   g_demand.SetTransitionCallback({});
-  Status st = Status::Ok();
-  if (g_group) {
-    st = g_group->Rollback(drain_timeout_ms);
-    g_group.reset();
-  }
-  g_set_cursor_pos = nullptr;
-  g_clip_cursor = nullptr;
-  g_set_cursor = nullptr;
-  g_show_cursor = nullptr;
-  return st;
+  return RemoveHooks(drain_timeout_ms);
 }
 
 bool CursorLeaseController::AddTargetModule(uintptr_t module_base) {
